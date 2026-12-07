@@ -12,7 +12,7 @@ first if you don't have one). The password is only sent to app.tittlelight.com a
 Everything lands in a folder next to this script, TittleDump-<date>/:
     report.txt                      what answered and what didn't
     signin.json                     login reply, with the token blanked out
-    groups_type0.json / _type1.json the emoji (0) and mood (1) group lists
+    groups_type<N>.json             group lists: 0 emoji, 1 mood, 4 clock, 5 music, 6 preview
     animations_group_<id>.json      the raw animation list of each group (frames included)
     binary/<id>_v<version>.bin.txt  linked binary data (base64), when an animation has one
     tittle_presets.json             every animation in the desktop app's own format
@@ -35,7 +35,7 @@ import urllib.request
 HOST = os.environ.get("TITTLE_HOST", "https://app.tittlelight.com")
 API = HOST + "/api/v1/"
 UA = "okhttp/3.8.0"          # what the Android app sent
-GROUP_EMOJI, GROUP_MOOD = 0, 1
+GROUP_EMOJI, GROUP_MOOD, GROUP_CLOCK, GROUP_MUSIC, GROUP_PREVIEW = 0, 1, 4, 5, 6
 FRAME_BYTES = 1536
 
 
@@ -116,11 +116,12 @@ def main():
         return 1
     log(rep, f"Login OK: HTTP {st}, user id {user.get('id')}")
 
-    st, raw = request(API + "auth/validate", token)
-    log(rep, f"Token check (auth/validate): HTTP {st}")
 
     presets, total = [], 0
-    for gtype, label in ((GROUP_MOOD, "mood"), (GROUP_EMOJI, "emoji")):
+    # Moods and emojis go into the preset pack. Clock faces, music visualisers and previews use other
+    # commands, so they are only saved raw (with their binary data) for later.
+    for gtype, label in ((GROUP_MOOD, "mood"), (GROUP_EMOJI, "emoji"), (GROUP_CLOCK, "clock"),
+                         (GROUP_MUSIC, "music"), (GROUP_PREVIEW, "preview")):
         st, raw = request(API + f"groups?type={gtype}", token)
         save(f"groups_type{gtype}.json", raw)
         groups = (parse(raw) or {}).get("groups") or []
@@ -144,6 +145,8 @@ def main():
                         bin64 = base64.b64encode(blob).decode()
                         save(f"binary/{a.get('id')}_v{a.get('version')}.bin.txt", bin64.encode())
                     log(rep, f"    {a.get('id')} '{a.get('name')}' v{a.get('version')}: binary data HTTP {bst}")
+                if gtype not in (GROUP_MOOD, GROUP_EMOJI):
+                    continue
                 ti = a.get("time_interval") or 50
                 group_id = a.get("group_id", gid)
                 presets.append({

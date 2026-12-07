@@ -2242,6 +2242,8 @@ def cloud_animations_from_json(obj):
         return None
     out = []
     for a in items:
+        if a.get("data_type") == 1 or a.get("binary_data"):
+            continue        # runs as a program on the cube: its data is in the preset pack, not in this reply
         fr = sorted((f for f in a.get("frames") or [] if isinstance(f, dict)),
                     key=lambda f: f.get("frame_order") or 0)
         frames = [x for x in (_cloud_frame(f.get("data")) for f in fr) if x]
@@ -3615,11 +3617,7 @@ class TittleDesktopApp:
         except Exception as e:
             messagebox.showerror("Could not read database", str(e))
             return
-        self.db_anims = anims
-        self.db_list.delete(0, tk.END)
-        for a in anims:
-            self.db_list.insert(tk.END, f"{a.name[:34]:<35} ID {a.anim_id} v{a.version} · {len(a)}f")
-        self.client.log(f"[+] {len(anims)} animation(s) recovered from {os.path.basename(path)}")
+        self._show_db_anims(anims, os.path.basename(path))
         for n in notes:
             self.client.log(f"    {n}")
 
@@ -3668,8 +3666,12 @@ class TittleDesktopApp:
         self.db_anims = anims
         self.db_list.delete(0, tk.END)
         for a in anims:
-            self.db_list.insert(tk.END, f"{a.name[:34]:<35} ID {a.anim_id} v{a.version} · {len(a)}f")
+            size = "on-cube program" if a.raw_binary else f"{len(a)}f"
+            self.db_list.insert(tk.END, f"{a.name[:34]:<35} ID {a.anim_id} v{a.version} · {size}")
         self.client.log(f"[+] {len(anims)} animation(s) recovered from {source}")
+        if any(a.raw_binary for a in anims):
+            self.client.log("    'on-cube program' presets run as a small program on the cube, so the preview here "
+                            "stays dark. Press Play to send them.")
 
     def _selected_db(self):
         sel = self.db_list.curselection()
