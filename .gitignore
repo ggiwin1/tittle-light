@@ -7,3 +7,6 @@ __pycache__/
 tittle_config.json
 .env
 web-app/decompiled_src/
+*.apk
+*.p12
+*.keystore
