@@ -9,7 +9,7 @@ PY=${PYTHON:-python3}
 pip install --upgrade pip pyinstaller pillow
 pyinstaller --noconfirm --clean --windowed --name TittleLight --icon icon.png \
     --osx-bundle-identifier com.claudeandchad.tittlelight \
-    --paths . --hidden-import tittle_image tittle_desktop.py
+    --paths . --hidden-import tittle_image --add-data "stock:stock" tittle_desktop.py
 cd dist && ditto -c -k --keepParent TittleLight.app TittleLight-mac.zip
 echo
 echo "Done. Your app is dist/TittleLight.app (zipped: dist/TittleLight-mac.zip)."

@@ -89,8 +89,9 @@ if getattr(sys, "frozen", False):   # packaged .exe / .app: keep settings in the
 else:
     CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tittle_config.json")
 
-APP_VERSION = "2026.12.07-r15"
+APP_VERSION = "2026.12.07-r16"
 FRAME_BYTES = 512 * 3
+LED_GAMMA = [0] + [max(24, int(round(255 * (v / 255) ** 0.45))) for v in range(1, 256)]   # preview only
 OPCODE_PAINT = 0x90
 OPCODE_MOOD = 0x50
 
@@ -1024,35 +1025,54 @@ class TittleClient:
         return bytes(pkt)
 
     def send_timer(self, packet, label, frames=None, raw_binary=None):
-        """Send a timer packet; an animation timer streams its frames if the cube asks."""
+        """Send one timer packet; an animation timer streams its frames if the cube asks."""
+        self.send_timers([(packet, label, frames, raw_binary)])
+
+    def send_timers(self, items, on_done=None):
+        """Send timer packets one after another: items = [(packet, label, frames, raw_binary)].
+        Every packet also carries this computer's date and time, which sets the cube's own clock."""
         if not self.ip:
             self.log("[ERROR] No IP configured.")
             return
         self.stop_current_action()
 
+        def _one(packet, label, frames, raw_binary):
+            fmt = self.pick_upload_format() if (frames or raw_binary) else None
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(3.5)
+            s.connect((self.ip, self.TCP_PORT))
+            try:
+                self._tx(s, packet)
+                resp = self._rx(s, 64)
+                if (frames or raw_binary) and resp and len(resp) > 5 and resp[4] == 1:
+                    self._stream_frames(s, frames, fmt, label, raw_binary, progress=False)
+                time.sleep(0.2)
+            finally:
+                s.close()
+            positive = bool(resp) and (resp[3] == 0 if len(resp) > 4 else resp[1] == 0)
+            return positive or bool((frames or raw_binary) and resp and len(resp) > 5 and resp[4] == 1)
+
         def _worker():
+            ok_all = True
             with self.lock:
-                try:
-                    fmt = self.pick_upload_format() if (frames or raw_binary) else None
-                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    s.settimeout(3.5)
-                    s.connect((self.ip, self.TCP_PORT))
-                    self._tx(s, packet)
-                    resp = self._rx(s, 64)
-                    if (frames or raw_binary) and resp and len(resp) > 5 and resp[4] == 1:
-                        self._stream_frames(s, frames, fmt, label, raw_binary, progress=False)
-                    time.sleep(0.2)
-                    s.close()
-                    positive = bool(resp) and (resp[3] == 0 if len(resp) > 4 else resp[1] == 0)
-                    if positive or (frames and resp and len(resp) > 5 and resp[4] == 1):
-                        self.log(f"[+] Timer saved on the cube: {label}")
-                        self.status_callback(f"Timer saved: {label}", "#10b981")
-                    else:
-                        self.log(f"[-] Cube did not confirm the timer ({label}); see the RX bytes above.")
-                        self.status_callback("Timer not confirmed - see the Debug tab", "#f59e0b")
-                except Exception as e:
-                    self.log(f"[ERROR] Timer failed: {e}")
-                    self.status_callback("Timer failed - check connection", "#ef4444")
+                for packet, label, frames, raw_binary in items:
+                    try:
+                        if _one(packet, label, frames, raw_binary):
+                            self.log(f"[+] Timer saved on the cube: {label}")
+                        else:
+                            ok_all = False
+                            self.log(f"[-] Cube did not confirm the timer ({label}); see the RX bytes above.")
+                    except Exception as e:
+                        ok_all = False
+                        self.log(f"[ERROR] Timer failed ({label}): {e}")
+            n = len(items)
+            if ok_all:
+                self.status_callback(f"{n} timer(s) saved on the cube" if n > 1 else f"Timer saved: {items[0][1]}",
+                                     "#10b981")
+            else:
+                self.status_callback("A timer was not confirmed - see the Debug tab", "#f59e0b")
+            if on_done:
+                on_done(ok_all)
 
         self.active_worker = threading.Thread(target=_worker, daemon=True)
         self.active_worker.start()
@@ -1173,9 +1193,9 @@ class TittleClient:
             self.log("[i] This cube doesn't report its timers (the official app never asked either). That does not "
                      "mean the timers are missing: the cube said OK when they were saved, and they keep working "
                      "with the app closed.")
-            sched = read_config(self.config_file).get("schedule")
-            if sched:
-                self.log(f"[i] What this app last saved to the cube: {sched}")
+            timers = read_config(self.config_file).get("timers")
+            if timers:
+                self.log(f"[i] What this app last saved to the cube: {timers}")
         return found
 
     @staticmethod
@@ -1811,9 +1831,111 @@ class Animation:
         self.version = version
         self.raw_interval = raw_interval
         self.raw_binary = raw_binary
+        # What the preview shows when it differs from what is sent: an on-cube program has no frames of its own,
+        # so its preview comes from the emulator (bundled in stock/previews.bin).
+        self.preview_frames = None
+        self.preview_ms = None
+        self.description = ""
+        self.group = ""
 
     def __len__(self):
         return len(self.frames)
+
+    @property
+    def shown_frames(self):
+        return self.preview_frames or self.frames
+
+    @property
+    def shown_ms(self):
+        return self.preview_ms or self.interval_ms
+
+
+# ---------------- built-in stock presets (bundled from the Tittle cloud dump, see cloud-tools/) ----------------
+def data_path(*parts):
+    """A file shipped next to the app (or inside the frozen Windows/Mac app)."""
+    for base in (getattr(sys, "_MEIPASS", ""), os.path.dirname(os.path.abspath(__file__))):
+        p = os.path.join(base, *parts)
+        if base and os.path.exists(p):
+            return p
+    return None
+
+
+class PreviewStore:
+    """Emulated preview frames of on-cube programs: stock/previews.bin, made by cloud-tools/make_stock_bundle.py.
+    Format TPV2: b"TPV2", u16 count, then per program u32 id, u16 version, u16 ms, u16 frames, u32 size, zlib(frames)."""
+
+    def __init__(self, path=None):
+        self.index = {}
+        self.blob = b""
+        path = path or data_path("stock", "previews.bin")
+        if not path:
+            return
+        try:
+            with open(path, "rb") as f:
+                self.blob = f.read()
+            if self.blob[:4] != b"TPV2":
+                self.blob = b""
+                return
+            n, = struct.unpack_from("<H", self.blob, 4)
+            pos = 6
+            for _ in range(n):
+                aid, ver, ms, nf, size = struct.unpack_from("<IHHHI", self.blob, pos)
+                pos += 14
+                self.index[(aid, ver)] = (ms, nf, pos, size)
+                pos += size
+        except Exception:
+            self.index, self.blob = {}, b""
+
+    def get(self, anim_id, version):
+        e = self.index.get((anim_id, version))
+        if not e:
+            return None
+        ms, nf, pos, size = e
+        raw = zlib.decompress(self.blob[pos:pos + size])
+        return ms, [bytearray(raw[i * FRAME_BYTES:(i + 1) * FRAME_BYTES]) for i in range(nf)]
+
+
+def attach_preview(anim, store):
+    """Give an on-cube program its emulated preview, if the store has one."""
+    if anim is not None and anim.raw_binary and anim.preview_frames is None and anim.anim_id is not None:
+        got = store.get(anim.anim_id, anim.version or 1) if store else None
+        if got:
+            anim.preview_ms, anim.preview_frames = got
+    return anim
+
+
+STOCK_GROUP_ORDER = ["Mood", "Soothe", "Game", "Native (Experimental)", "Expression", "Festive", "Food & Drinks",
+                     "Weather", "Others", "Constellations"]
+
+
+def load_stock_presets():
+    """All bundled presets: [(group name, Animation)], the 138 stock ones plus our native programs."""
+    import gzip
+    out = []
+    for fname in ("stock_presets.json.gz", "native_presets.json.gz"):
+        path = data_path("stock", fname)
+        if not path:
+            continue
+        try:
+            with gzip.open(path, "rt", encoding="utf-8") as fh:
+                pack = json.load(fh)
+        except Exception:
+            continue
+        anims = cloud_animations_from_json(pack) or []
+        raw = [a for a in pack.get("animations", []) if isinstance(a, dict)]
+        by_key = {(a.get("anim_id"), a.get("anim_version") or 1): a for a in raw}
+        for an in anims:
+            meta = by_key.get((an.anim_id, an.version), {})
+            group = meta.get("group_name") or ("Mood" if an.opcode == OPCODE_MOOD else "Emoji")
+            if "constellation" in group.lower():
+                group = "Constellations"
+            an.group = group
+            an.description = meta.get("description", "")
+            an.name = re.sub(r"^(Mood|Emoji) · ", "", an.name)
+            out.append((group, an))
+    rank = {g: i for i, g in enumerate(STOCK_GROUP_ORDER)}
+    out.sort(key=lambda ga: (rank.get(ga[0], 99), ga[0]))
+    return out
 
 
 def _parse_color(v):
@@ -2215,7 +2337,8 @@ def cloud_animations_from_json(obj):
         out = []
         for a in items:
             frames = []
-            for fr in a.get("frames") or []:
+            fl = a.get("frames")
+            for fr in (fl if isinstance(fl, list) else []):      # on-cube programs say "frames": 1
                 try:
                     frames.append(_parse_frame(fr))
                 except Exception:
@@ -2419,6 +2542,8 @@ class TittleDesktopApp:
         self.preview_job = None
 
         self.preset_registry = []        # (title, generator) for every preset card, used by the tray menu
+        self.previews = PreviewStore()
+        self.stock = load_stock_presets()
         self._setup_tray_var()
         self._build_header()
         self._build_tabs()
@@ -2576,6 +2701,11 @@ class TittleDesktopApp:
             return [Item(title, post(lambda t=title, g=gen: self.play_generator(t, g)))
                     for grp, title, gen in self.preset_registry if grp == group]
 
+        def stock_items(groups):
+            items = [Item(f"{a.name}" if len(groups) == 1 else f"{g} · {a.name}", post(lambda a=a: self.play_stock(a)))
+                     for g, a in self.stock if g in groups]
+            return items or [Item("(none)", None, enabled=False)]
+
         def bright_action(v):          # pystray actions take exactly (icon, item)
             def act(icon=None, item=None):
                 self.cur_intensity = v       # so the tick moves straight away, before the window catches up
@@ -2583,9 +2713,7 @@ class TittleDesktopApp:
             return act
 
         def saved_items():
-            items = [Item(p["name"], post(lambda p=p: self.client.play_stored(
-                p["id"], p["version"], p.get("opcode", OPCODE_MOOD), self.cur_intensity, name=p["name"])))
-                for p in self._saved_presets()]
+            items = [Item(p["name"], post(lambda p=p: self.play_saved(p))) for p in self._saved_presets()]
             return items or [Item("(none saved yet)", None, enabled=False)]
 
         menu = Menu(
@@ -2598,6 +2726,8 @@ class TittleDesktopApp:
                      checked=lambda item, v=val: abs(self.cur_intensity - v) <= 12)
                 for pct, val in ((100, 255), (75, 191), (50, 128), (25, 64), (10, 26))])),
             Menu.SEPARATOR,
+            Item("Stock moods", Menu(lambda: stock_items(("Mood", "Soothe", "Game")))),
+            Item("Native (Experimental)", Menu(lambda: stock_items(("Native (Experimental)",)))),
             Item("Look-alike moods", Menu(lambda: preset_items("look"))),
             Item("3D presets", Menu(lambda: preset_items("3d"))),
             Item("⭐ Saved presets", Menu(saved_items)),
@@ -2630,12 +2760,29 @@ class TittleDesktopApp:
         except Exception:
             pass
 
-    def play_generator(self, name, gen_func, interval_ms=None, num_frames=None, opcode=OPCODE_PAINT):
-        """Render a preset at the chosen smoothness/speed, show it in the preview and upload it."""
+    def _render_generator(self, name, gen_func, interval_ms=None, num_frames=None, opcode=OPCODE_PAINT):
         num_frames, interval_ms = motion_plan(gen_func, self.smooth_var.get(), self.speed_var.get(),
                                               (interval_ms or 80) * (num_frames or 16) / 1000.0)
-        anim = Animation(name, render_frames(gen_func, num_frames, interval_ms), interval_ms,
+        return Animation(name, render_frames(gen_func, num_frames, interval_ms), interval_ms,
                          self.cur_intensity, opcode)
+
+    def _click_to_preview(self, card, action):
+        """Clicking a preset card (but not its Play button) previews it."""
+        def bind(w):
+            if not isinstance(w, tk.Button):
+                w.bind("<Button-1>", lambda e: action())
+                w.configure(cursor="hand2")
+            for c in w.winfo_children():
+                bind(c)
+        bind(card)
+
+    def preview_generator(self, name, gen_func, interval_ms=None, num_frames=None):
+        """Show a preset in the preview without sending it."""
+        self.set_current(self._render_generator(name, gen_func, interval_ms, num_frames))
+
+    def play_generator(self, name, gen_func, interval_ms=None, num_frames=None, opcode=OPCODE_PAINT):
+        """Render a preset at the chosen smoothness/speed, show it in the preview and upload it."""
+        anim = self._render_generator(name, gen_func, interval_ms, num_frames, opcode)
         self.set_current(anim)
         self.client.upload_frames(name, anim.frames, anim.interval_ms, anim.intensity, None, opcode)
 
@@ -2684,6 +2831,10 @@ class TittleDesktopApp:
         self._init_lamp_tab()
 
         # Tab 2: Official Presets
+        self.tab_stock = tk.Frame(self.notebook, bg="#0f172a", padx=15, pady=15)
+        self.notebook.add(self.tab_stock, text="⭐ Stock Presets")
+        self._init_stock_tab()
+
         self.tab_presets = tk.Frame(self.notebook, bg="#0f172a", padx=15, pady=15)
         self.notebook.add(self.tab_presets, text="🎨 Look-alikes")
         self._init_official_presets_tab()
@@ -2914,7 +3065,7 @@ class TittleDesktopApp:
             cl.play_stored(info["anim_id"], info["version"], info["mode"], value, name=names.get(info["anim_id"]))
             return
         if info and info["mode"] == 0x10 and (not last or last[0] != "set_solid_color"):
-            rgb = read_config(cl.config_file).get("schedule", {}).get("rgb")
+            rgb = next((t.get("rgb") for t in self._timers() if t.get("enabled") and t.get("action") == "lamp"), None)
             if rgb and any(rgb):
                 cl.log(f"[*] Brightness {value}: the schedule's lamp colour is showing, re-sending it")
                 cl.set_solid_color(*rgb, value)
@@ -2933,29 +3084,25 @@ class TittleDesktopApp:
         getattr(cl, method)(*args, **kwargs)
 
     def _schedule_morning_follow(self):
-        """The saved morning-on timer keeps its own brightness on the cube; update it to match (after a pause)."""
+        """Lamp and mood timers set to follow the brightness slider are re-saved to match (after a pause)."""
         job = getattr(self, "_morning_job", None)
         if job:
             self.root.after_cancel(job)
-        self._morning_job = self.root.after(2500, self._resave_morning)
+        self._morning_job = self.root.after(2500, self._resave_following)
 
-    def _resave_morning(self):
+    def _resave_following(self):
         self._morning_job = None
-        sc = read_config(self.client.config_file).get("schedule", {})
-        if not sc.get("morning_enabled") or sc.get("intensity") == self.cur_intensity or not self.client.ip:
+        if not self.client.ip:
             return
-        start, end = tuple(sc.get("on", (7, 0))), tuple(sc.get("off", (23, 0)))
-        if sc.get("kind") == "anim":
-            a = self.current
-            if a is None or (a.anim_id or content_anim_id(a.frames)) != sc.get("anim_id"):
-                return                               # the Files preview has changed since; leave the timer alone
-            self.on_save_morning(True)
+        timers = self._timers()
+        changed = [t for t in timers if t.get("enabled") and t.get("follow") and t.get("action") in ("lamp", "mood")
+                   and t.get("intensity") != self.cur_intensity]
+        if not changed:
             return
-        rgb = sc.get("rgb") or [self.cur_r, self.cur_g, self.cur_b]
-        pkt = TittleClient.build_lamp_timer(self.MORNING_TIMER_ID, start, end, tuple(rgb), self.cur_intensity, EVERY_DAY, True)
-        sc["intensity"] = self.cur_intensity
-        update_config(self.client.config_file, schedule=sc)
-        self.client.send_timer(pkt, f"morning-on brightness now {round(self.cur_intensity / 2.55)}%")
+        for t in changed:
+            t["intensity"] = self.cur_intensity
+        self._save_timers(timers)
+        self.client.send_timers([self._timer_packet(t) for t in changed])
 
     def send_cur_lamp(self):
         threading.Thread(target=lambda: self.client.set_solid_color(
@@ -2965,6 +3112,195 @@ class TittleDesktopApp:
     # --------------------------------------------------------------------------
     # TAB 2: OFFICIAL PRESETS (Uploads full 3D multi-frame loops into cube RAM)
     # --------------------------------------------------------------------------
+    # --------------------------------------------------------------------------
+    # TAB: STOCK PRESETS (all 138 originals, bundled, plus our native programs)
+    # --------------------------------------------------------------------------
+    def _init_stock_tab(self):
+        tk.Label(self.tab_stock, text="The original Tittle presets", font=("Segoe UI", 11, "bold"), fg="#f8fafc",
+                 bg="#0f172a").pack(anchor=tk.W)
+        tk.Label(self.tab_stock, wraplength=980, justify=tk.LEFT, font=("Segoe UI", 9), fg="#94a3b8", bg="#0f172a",
+                 text="All 138 presets from the Tittle cloud are built in. Most are small programs that run on the cube "
+                      "itself, so the preview here is a simulation (the speed is approximate). Click to preview, "
+                      "double-click or Play to send. 'Native (Experimental)' are new programs made the same way.").pack(
+            anchor=tk.W, pady=(2, 8))
+        body = tk.Frame(self.tab_stock, bg="#0f172a")
+        body.pack(fill=tk.BOTH, expand=True)
+        self._preview_panel(body, "Click a preset to preview it. Double-click or Play sends it to the cube.").pack(
+            side=tk.RIGHT, fill=tk.Y, padx=(8, 0))
+        left = tk.Frame(body, bg="#1e293b", padx=10, pady=10)
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        if not self.stock:
+            tk.Label(left, text="The built-in presets are missing (stock/ folder next to the app).", fg="#f59e0b",
+                     bg="#1e293b", font=("Segoe UI", 10)).pack(anchor=tk.W)
+            return
+        groups = []
+        for g, _a in self.stock:
+            if g not in groups:
+                groups.append(g)
+        lists = tk.Frame(left, bg="#1e293b")
+        lists.pack(fill=tk.BOTH, expand=True)
+        self.stock_groups = tk.Listbox(lists, width=22, bg="#020617", fg="#38bdf8", font=("Segoe UI", 10), bd=0,
+                                       selectbackground="#2563eb", activestyle="none", exportselection=False)
+        self.stock_groups.pack(side=tk.LEFT, fill=tk.Y)
+        for g in groups:
+            n = sum(1 for gg, _a in self.stock if gg == g)
+            self.stock_groups.insert(tk.END, f"{g} ({n})")
+        f = tk.Frame(lists, bg="#020617")
+        f.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0))
+        self.stock_list = tk.Listbox(f, bg="#020617", fg="#e2e8f0", font=("Segoe UI", 10), bd=0,
+                                     selectbackground="#2563eb", activestyle="none", exportselection=False)
+        sb = tk.Scrollbar(f, orient=tk.VERTICAL, command=self.stock_list.yview)
+        self.stock_list.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.stock_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.stock_info = tk.Label(left, text="", font=("Segoe UI", 9), fg="#94a3b8", bg="#1e293b", wraplength=520,
+                                   justify=tk.LEFT)
+        self.stock_info.pack(anchor=tk.W, pady=(8, 0))
+        row = tk.Frame(left, bg="#1e293b")
+        row.pack(anchor=tk.W, pady=(6, 0))
+        tk.Button(row, text="▶ Play", bg="#10b981", fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=10, pady=4,
+                  cursor="hand2", command=self.on_play_stock).pack(side=tk.LEFT)
+        tk.Button(row, text="⭐ Add to Saved presets", bg="#a855f7", fg="white", font=("Segoe UI", 9, "bold"), bd=0,
+                  padx=10, pady=4, cursor="hand2", command=self.on_save_stock).pack(side=tk.LEFT, padx=6)
+        self._stock_groups = groups
+        self._stock_shown = []
+
+        wcard = tk.Frame(left, bg="#0f172a", padx=10, pady=8)
+        wcard.pack(fill=tk.X, pady=(10, 0))
+        tk.Label(wcard, text="🌦 Weather mode", font=("Segoe UI", 10, "bold"), fg="#38bdf8", bg="#0f172a").pack(anchor=tk.W)
+        wr = tk.Frame(wcard, bg="#0f172a"); wr.pack(anchor=tk.W, pady=(4, 0))
+        tk.Label(wr, text="Town:", font=("Segoe UI", 9), fg="#cbd5e1", bg="#0f172a").pack(side=tk.LEFT)
+        self.weather_city = tk.StringVar(value=read_config(self.client.config_file).get("weather_city", ""))
+        tk.Entry(wr, textvariable=self.weather_city, width=22, bg="#020617", fg="#38bdf8", insertbackground="white",
+                 bd=1).pack(side=tk.LEFT, padx=4)
+        tk.Button(wr, text="▶ Start", bg="#10b981", fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=8, pady=2,
+                  cursor="hand2", command=self.on_weather_start).pack(side=tk.LEFT, padx=4)
+        tk.Button(wr, text="Stop", bg="#334155", fg="white", font=("Segoe UI", 9), bd=0, padx=8, pady=2,
+                  cursor="hand2", command=self.on_weather_stop).pack(side=tk.LEFT)
+        self.weather_lbl = tk.Label(wcard, text="Plays the stock weather animation for the weather outside, updated "
+                                                "every 30 minutes while this app is open (weather from open-meteo.com).",
+                                    font=("Segoe UI", 8), fg="#94a3b8", bg="#0f172a", wraplength=520, justify=tk.LEFT)
+        self.weather_lbl.pack(anchor=tk.W, pady=(4, 0))
+
+        def show_group(_e=None):
+            sel = self.stock_groups.curselection()
+            g = groups[sel[0]] if sel else groups[0]
+            self._stock_shown = [a for gg, a in self.stock if gg == g]
+            self.stock_list.delete(0, tk.END)
+            for a in self._stock_shown:
+                self.stock_list.insert(tk.END, a.name)
+        self.stock_groups.bind("<<ListboxSelect>>", show_group)
+        self.stock_list.bind("<<ListboxSelect>>", lambda e: self.on_select_stock())
+        self.stock_list.bind("<Double-Button-1>", lambda e: self.on_play_stock())
+        self.stock_list.bind("<Return>", lambda e: self.on_play_stock())
+        self.stock_groups.selection_set(0)
+        show_group()
+
+    def _selected_stock(self):
+        sel = self.stock_list.curselection()
+        return self._stock_shown[sel[0]] if sel and sel[0] < len(self._stock_shown) else None
+
+    def on_select_stock(self):
+        a = self._selected_stock()
+        if not a:
+            return
+        self.set_current(a)
+        kind = "on-cube program" if a.raw_binary else f"{len(a)} frames"
+        extra = "  Experimental: if the cube freezes, unplug it for a few seconds." if a.group.startswith("Native") else ""
+        self.stock_info.configure(text=f"{a.name} · {a.group} · ID {a.anim_id} v{a.version} · {kind}. "
+                                       f"{a.description}{extra}")
+
+    def play_stock(self, a):
+        self.set_current(a)
+        self.client.upload_frames(a.name, a.frames, a.interval_ms, self.cur_intensity, a.anim_id, a.opcode,
+                                  a.version, a.raw_interval, a.raw_binary)
+
+    def on_play_stock(self):
+        a = self._selected_stock()
+        if a:
+            self.play_stock(a)
+
+    def on_save_stock(self):
+        a = self._selected_stock()
+        if not a:
+            return
+        presets = self._saved_presets()
+        if not any(p["id"] == a.anim_id and p["version"] == a.version for p in presets):
+            presets.append({"name": a.name, "id": a.anim_id, "version": a.version, "opcode": a.opcode})
+            update_config(self.client.config_file, stored_presets=presets)
+            self._refresh_saved()
+        self.client.log(f"[+] '{a.name}' added to ⭐ Saved presets (it plays from the cube once it has been sent once).")
+
+    # ---- weather mode (the official app asked Tittle's server; open-meteo.com is free and needs no key) ----
+    WMO_TO_STOCK = [((0,), "Sunny"), ((1,), "Few Clouds"), ((2,), "Scattered Clouds"), ((3,), "Broken Clouds"),
+                    ((45, 48), "Mist"), (tuple(range(51, 58)) + (80, 81, 82), "Shower Rain"),
+                    (tuple(range(61, 68)), "Rain"), (tuple(range(71, 78)) + (85, 86), "Snow"),
+                    ((95, 96, 99), "Thunder")]
+
+    def _weather_preset(self, code, is_day):
+        name = "Broken Clouds"
+        for codes, nm in self.WMO_TO_STOCK:
+            if code in codes:
+                name = nm
+                break
+        if name == "Sunny" and not is_day:
+            name = "Moon"
+        return next((a for g, a in self.stock if g == "Weather" and a.name == name), None), name
+
+    @staticmethod
+    def _http_json(url):
+        import urllib.request
+        req = urllib.request.Request(url, headers={"User-Agent": "TittleLight-desktop"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def on_weather_start(self):
+        city = self.weather_city.get().strip()
+        if not city:
+            messagebox.showinfo("Weather", "Type your town first.")
+            return
+        update_config(self.client.config_file, weather_city=city)
+        self._weather_on = True
+        self._weather_anim = None
+        self._bg(self._weather_update, city)
+
+    def on_weather_stop(self):
+        self._weather_on = False
+        job = getattr(self, "_weather_job", None)
+        if job:
+            self.root.after_cancel(job)
+            self._weather_job = None
+        self.weather_lbl.configure(text="Weather mode stopped.")
+
+    def _weather_update(self, city):
+        from urllib.parse import quote
+        try:
+            geo = self._http_json(f"https://geocoding-api.open-meteo.com/v1/search?count=1&name={quote(city)}")
+            if not geo.get("results"):
+                raise ValueError(f"couldn't find a town called '{city}'")
+            g = geo["results"][0]
+            cur = self._http_json(f"https://api.open-meteo.com/v1/forecast?latitude={g['latitude']}"
+                                  f"&longitude={g['longitude']}&current=weather_code,is_day,temperature_2m")["current"]
+        except Exception as e:
+            self.events.put(("call", lambda: self.weather_lbl.configure(text=f"Weather not available: {e}")))
+            return
+        anim, name = self._weather_preset(int(cur.get("weather_code", 3)), bool(cur.get("is_day", 1)))
+
+        def ui():
+            if not getattr(self, "_weather_on", False):
+                return
+            prev = getattr(self, "_weather_anim", None)
+            if prev is not None and self.client.last_anim_id not in (None, prev.anim_id):
+                self.on_weather_stop()           # something else was played since: weather mode ends
+                return
+            self.weather_lbl.configure(text=f"{g.get('name')}: {name}, {cur.get('temperature_2m')}°. "
+                                            f"Next update in 30 minutes.")
+            if anim is not None and (prev is None or prev.anim_id != anim.anim_id):
+                self.play_stock(anim)
+            self._weather_anim = anim
+            self._weather_job = self.root.after(30 * 60 * 1000, lambda: self._bg(self._weather_update, city))
+        self.events.put(("call", ui))
+
     def _init_official_presets_tab(self):
         tk.Label(self.tab_presets, text="Look-alike moods (NOT the official animations)",
                  font=("Segoe UI", 11, "bold"), fg="#f8fafc", bg="#0f172a").pack(anchor=tk.W, pady=(0, 4))
@@ -2973,8 +3309,11 @@ class TittleDesktopApp:
                  font=("Segoe UI", 9), fg="#38bdf8", bg="#0f172a").pack(anchor=tk.W, pady=(0, 6))
         self._motion_controls(self.tab_presets)
 
-        grid = tk.Frame(self.tab_presets, bg="#0f172a")
-        grid.pack(fill=tk.BOTH, expand=True)
+        body = tk.Frame(self.tab_presets, bg="#0f172a")
+        body.pack(fill=tk.BOTH, expand=True)
+        self._preview_panel(body).pack(side=tk.RIGHT, fill=tk.Y, padx=(8, 0))
+        grid = tk.Frame(body, bg="#0f172a")
+        grid.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         presets = [
             ("🔥 Fireplace", All3DGenerators.fire, 90, "Flickering flames rising from the base"),
@@ -3002,6 +3341,7 @@ class TittleDesktopApp:
                             bd=0, padx=8, pady=4, cursor="hand2",
                             command=lambda n=name, g=gen_func, itv=interval: self.play_generator(n, g, itv))
             btn.pack(anchor=tk.E)
+            self._click_to_preview(card, lambda n=name, g=gen_func, itv=interval: self.preview_generator(n, g, itv))
 
         for c in range(3):
             grid.columnconfigure(c, weight=1)
@@ -3017,8 +3357,11 @@ class TittleDesktopApp:
         self._motion_controls(self.tab_novel)
 
         # Other Novel Presets
-        novel_grid = tk.Frame(self.tab_novel, bg="#0f172a")
-        novel_grid.pack(fill=tk.BOTH, expand=True)
+        body = tk.Frame(self.tab_novel, bg="#0f172a")
+        body.pack(fill=tk.BOTH, expand=True)
+        self._preview_panel(body).pack(side=tk.RIGHT, fill=tk.Y, padx=(8, 0))
+        novel_grid = tk.Frame(body, bg="#0f172a")
+        novel_grid.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         generators = [
             ("🌀 4D Tesseract", All3DGenerators.tesseract, 85, "Projection of 4D hypercube turning inside-out", 16),
@@ -3050,6 +3393,7 @@ class TittleDesktopApp:
                             bd=0, padx=8, pady=1, cursor="hand2",
                             command=lambda t=title, f=func, i=itv, n=nframes: self.play_generator(t, f, i, n))
             btn.pack(anchor=tk.E)
+            self._click_to_preview(card, lambda t=title, f=func, i=itv, n=nframes: self.preview_generator(t, f, i, n))
 
         for c in range(3):
             novel_grid.columnconfigure(c, weight=1)
@@ -3265,6 +3609,13 @@ class TittleDesktopApp:
         btn(c1, "✨ Make animation", self.on_pic_make, "#2563eb").pack(anchor=tk.W, pady=(6, 0))
 
         c2 = card("B · With any AI chat")
+        r = tk.Frame(c2, bg="#1e293b"); r.pack(fill=tk.X, pady=(4, 0))
+        lab(r, "Style:").pack(side=tk.LEFT)
+        self.pic_style = tk.StringVar(value="formula" if hasattr(it, "build_formula_prompt") else "sprite")
+        for val, txt in (("formula", "Light formula: fills the cube like the stock moods"),
+                         ("sprite", "Picture: an 8x8 sprite that moves")):
+            tk.Radiobutton(r, text=txt, variable=self.pic_style, value=val, bg="#1e293b", fg="#e2e8f0",
+                           selectcolor="#0f172a", activebackground="#1e293b", font=("Segoe UI", 9)).pack(side=tk.LEFT)
         r = tk.Frame(c2, bg="#1e293b"); r.pack(fill=tk.X, pady=4)
         lab(r, "Describe it in words:").pack(side=tk.LEFT)
         self.pic_idea = tk.Entry(r, width=34, bg="#0f172a", fg="#38bdf8", insertbackground="white", bd=1)
@@ -3322,10 +3673,13 @@ class TittleDesktopApp:
         if not idea and not picture:
             messagebox.showinfo("Describe it first", "Type an idea in words, or tick 'I'll also attach a picture'.")
             return
-        try:
-            prompt = self.image_tool.build_prompt(idea, picture=picture)
-        except TypeError:                     # an older tittle_image.py next to this file
-            prompt = self.image_tool.build_prompt(idea)
+        if self.pic_style.get() == "formula" and hasattr(self.image_tool, "build_formula_prompt"):
+            prompt = self.image_tool.build_formula_prompt(idea, picture=picture)
+        else:
+            try:
+                prompt = self.image_tool.build_prompt(idea, picture=picture)
+            except TypeError:                     # an older tittle_image.py next to this file
+                prompt = self.image_tool.build_prompt(idea)
         self.root.clipboard_clear()
         self.root.clipboard_append(prompt)
         self.pic_status.configure(text="Prompt copied. Paste it into any AI chat" +
@@ -3359,13 +3713,11 @@ class TittleDesktopApp:
     # --------------------------------------------------------------------------
     def _init_originals_tab(self):
         hdr = lambda t: tk.Label(self.tab_orig, text=t, font=("Segoe UI", 11, "bold"), fg="#f8fafc", bg="#0f172a")
-        hdr("Get the original animations back").pack(anchor=tk.W)
+        hdr("Recovery tools").pack(anchor=tk.W)
         tk.Label(self.tab_orig, wraplength=980, justify=tk.LEFT, font=("Segoe UI", 9), fg="#94a3b8", bg="#0f172a",
-                 text="The official app never shipped the mood/emoji animations: it downloaded them from "
-                      "app.tittlelight.com, which is gone. Two places may still hold them: (1) the cube itself, which keeps "
-                      "animations it has played under their original ID and plays them without a download, and (2) an old "
-                      "phone (Android or iPhone) that had the app, whose app data may still hold the animations it downloaded.").pack(
-            anchor=tk.W, pady=(2, 10))
+                 text="All 138 original presets are now built in: see the ⭐ Stock Presets tab. These tools are still "
+                      "here for anything else: animations the cube itself holds (by ID), and the old app's data from a "
+                      "phone or Mac.").pack(anchor=tk.W, pady=(2, 10))
 
         def card(parent, title):
             f = tk.Frame(parent, bg="#1e293b", padx=12, pady=10)
@@ -3547,8 +3899,22 @@ class TittleDesktopApp:
     def on_play_saved(self):
         i, presets = self._selected_saved()
         if i is not None:
-            p = presets[i]
-            self.client.play_stored(p["id"], p["version"], p.get("opcode", OPCODE_MOOD), self.cur_intensity, name=p["name"])
+            self.play_saved(presets[i])
+
+    def _stock_by_id(self, anim_id, version):
+        for _g, a in self.stock:
+            if a.anim_id == anim_id and a.version == version:
+                return a
+        return None
+
+    def play_saved(self, p):
+        """A saved preset that is also built in is sent in full if the cube has lost it; others play by ID."""
+        a = self._stock_by_id(p["id"], p["version"])
+        if a is not None:
+            self.play_stock(a)
+        else:
+            self.client.play_stored(p["id"], p["version"], p.get("opcode", OPCODE_MOOD), self.cur_intensity,
+                                    name=p["name"])
 
     def on_rename_saved(self):
         i, presets = self._selected_saved()
@@ -3670,8 +4036,8 @@ class TittleDesktopApp:
             self.db_list.insert(tk.END, f"{a.name[:34]:<35} ID {a.anim_id} v{a.version} · {size}")
         self.client.log(f"[+] {len(anims)} animation(s) recovered from {source}")
         if any(a.raw_binary for a in anims):
-            self.client.log("    'on-cube program' presets run as a small program on the cube, so the preview here "
-                            "stays dark. Press Play to send them.")
+            self.client.log("    'on-cube program' presets run as a small program on the cube; the preview simulates "
+                            "the ones that are built in. Press Play to send them.")
 
     def _selected_db(self):
         sel = self.db_list.curselection()
@@ -3701,106 +4067,331 @@ class TittleDesktopApp:
         self.client.log(f"[+] Exported {len(self.db_anims)} recovered animations to {folder}")
 
     # --------------------------------------------------------------------------
-    # TAB 8: HARDWARE ON/OFF SCHEDULE (0x80 timers, stored and run by the cube)
+    # TAB 8: SCHEDULE - timers stored and run by the cube (OpCode 0x80), like the official app's timer list
     # --------------------------------------------------------------------------
-    NIGHT_TIMER_ID = 1001
-    MORNING_TIMER_ID = 1002
+    DAY_NAMES = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")     # bit 0 = Sunday, as in the app
+    TIMER_ACTIONS = {"off": "Turn off", "lamp": "Lamp colour", "mood": "Play a preset", "clock": "Show the clock"}
+
+    def _timers(self):
+        cfg = read_config(self.client.config_file)
+        timers = cfg.get("timers")
+        if timers is None:                          # r15 and older: one night-off and one morning-on timer
+            timers, sc = [], cfg.get("schedule", {})
+            if sc.get("off"):
+                timers.append({"id": 1001, "enabled": bool(sc.get("night_enabled", True)), "action": "off",
+                               "start": list(sc["off"]), "end": list(sc["off"]), "days": EVERY_DAY})
+            if sc.get("morning_enabled"):
+                t = {"id": 1002, "enabled": True, "action": "lamp", "start": list(sc.get("on", (7, 0))),
+                     "end": list(sc.get("off", (23, 0))), "days": EVERY_DAY, "rgb": sc.get("rgb") or [255, 160, 60],
+                     "intensity": sc.get("intensity", 128), "follow": True}
+                stock = self._stock_by_id(sc.get("anim_id"), 1) if sc.get("kind") == "anim" else None
+                if stock is None and sc.get("kind") == "anim":
+                    stock = next((a for _g, a in self.stock if a.anim_id == sc.get("anim_id")), None)
+                if stock is not None:
+                    t.update(action="mood", preset={"anim_id": stock.anim_id, "version": stock.version,
+                                                    "name": stock.name})
+                timers.append(t)
+        return [dict(t) for t in timers if isinstance(t, dict)]
+
+    def _save_timers(self, timers):
+        update_config(self.client.config_file, timers=timers)
+        if hasattr(self, "timer_list"):
+            self._refresh_timer_list()
+
+    def _days_text(self, days):
+        days = days or EVERY_DAY
+        if days & 0x7F == 0x7F:
+            return "Every day"
+        if days & 0x7F == 0b0111110:
+            return "Mon-Fri"
+        if days & 0x7F == 0b1000001:
+            return "Weekends"
+        return " ".join(n for i, n in enumerate(self.DAY_NAMES) if days & (1 << i))
+
+    def _timer_text(self, t):
+        hm = lambda v: f"{v[0]:02d}:{v[1]:02d}"
+        act = t.get("action")
+        if act == "off":
+            what = f"off at {hm(t['start'])}"
+        else:
+            span = f"{hm(t['start'])}-{hm(t['end'])}"
+            if act == "lamp":
+                what = f"{span} lamp #{''.join(f'{c:02x}' for c in t.get('rgb', [255, 255, 255]))}"
+            elif act == "mood":
+                what = f"{span} '{t.get('preset', {}).get('name', '?')}'"
+            else:
+                what = f"{span} clock face {t.get('clock', {}).get('id', 1)}"
+            what += f" at {round(t.get('intensity', 128) / 2.55)}%" + (" (follows ☀)" if t.get("follow") else "")
+        return f"{'✅' if t.get('enabled') else '⏸'}  {self._days_text(t.get('days')):<14} {what}"
+
+    def _timer_packet(self, t, enabled=None):
+        """(packet, label, frames, raw_binary) for one timer, like the official app builds them."""
+        en = t.get("enabled", True) if enabled is None else enabled
+        days = t.get("days") or EVERY_DAY
+        start, end = tuple(t.get("start", (7, 0))), tuple(t.get("end", (23, 0)))
+        label = self._timer_text(dict(t, enabled=en))[3:].strip()
+        tid, act = int(t["id"]), t.get("action")
+        if act == "off":
+            return TittleClient.build_switch_off_timer(tid, start[0], start[1], days, en), label, None, None
+        inten = clamp(t.get("intensity", 128))
+        if act == "lamp":
+            return (TittleClient.build_lamp_timer(tid, start, end, tuple(t.get("rgb", (255, 255, 255))), inten, days, en),
+                    label, None, None)
+        if act == "clock":
+            c = t.get("clock", {})
+            pkt = TittleClient.build_animation_timer(tid, start, end, 1, 0, int(c.get("id", 1)), int(c.get("version", 1)),
+                                                     inten, days, en, action=4)
+            return pkt, label, None, None
+        p = t.get("preset", {})
+        a = self._stock_by_id(p.get("anim_id"), p.get("version", 1))
+        if a is not None:
+            interval = a.raw_interval if a.raw_interval is not None else TittleClient.interval_byte(a.opcode, a.interval_ms)
+            pkt = TittleClient.build_animation_timer(tid, start, end, len(a), interval, a.anim_id, a.version,
+                                                     inten, days, en, action=2)
+            return pkt, label, (a.frames if en and not a.raw_binary else None), (a.raw_binary if en else None)
+        # a saved ID the cube holds (found by a scan): nothing to send but the timer itself
+        pkt = TittleClient.build_animation_timer(tid, start, end, 1, 0xF4, int(p.get("anim_id", 1)),
+                                                 int(p.get("version", 1)), inten, days, en, action=2)
+        return pkt, label, None, None
 
     def _init_schedule_tab(self):
-        cfg = read_config().get("schedule", {})
-        tk.Label(self.tab_sched, text="Overnight Schedule (cube-side timers, OpCode 0x80)", font=("Segoe UI", 11, "bold"),
+        tk.Label(self.tab_sched, text="Schedule (timers stored and run by the cube)", font=("Segoe UI", 11, "bold"),
                  fg="#f8fafc", bg="#0f172a").pack(anchor=tk.W)
         tk.Label(self.tab_sched, wraplength=980, justify=tk.LEFT, font=("Segoe UI", 9), fg="#94a3b8", bg="#0f172a",
-                 text="Timers are stored in the cube and run every day, even when this app is closed. Each Save also "
-                      "sets the cube's clock from this computer.").pack(anchor=tk.W, pady=(2, 12))
-
-        def time_row(parent, label, h, m):
-            row = tk.Frame(parent, bg="#1e293b"); row.pack(anchor=tk.W, pady=4)
-            tk.Label(row, text=label, font=("Segoe UI", 10, "bold"), fg="#e2e8f0", bg="#1e293b", width=26,
-                     anchor="w").pack(side=tk.LEFT)
-            hv, mv = tk.StringVar(value=f"{h:02d}"), tk.StringVar(value=f"{m:02d}")
-            for var, top in ((hv, 23), (mv, 59)):
-                tk.Spinbox(row, from_=0, to=top, textvariable=var, width=3, format="%02.0f", wrap=True,
-                           font=("Consolas", 12), bg="#0f172a", fg="#38bdf8", buttonbackground="#334155").pack(side=tk.LEFT)
-                if var is hv:
-                    tk.Label(row, text=":", font=("Consolas", 12), fg="#e2e8f0", bg="#1e293b").pack(side=tk.LEFT)
-            return row, hv, mv
+                 text="Like the official app: each timer is saved inside the cube and runs on the cube's own clock, "
+                      "even with this computer off. Every save also sets the cube's clock from this computer. "
+                      "The cube can't report its timers, so this list shows what the app last saved.").pack(
+            anchor=tk.W, pady=(2, 10))
+        box = tk.Frame(self.tab_sched, bg="#1e293b", padx=12, pady=10)
+        box.pack(fill=tk.BOTH, expand=True)
+        f = tk.Frame(box, bg="#020617")
+        f.pack(fill=tk.BOTH, expand=True)
+        self.timer_list = tk.Listbox(f, bg="#020617", fg="#e2e8f0", font=("Consolas", 10), bd=0, height=10,
+                                     selectbackground="#2563eb", activestyle="none", exportselection=False)
+        sb = tk.Scrollbar(f, orient=tk.VERTICAL, command=self.timer_list.yview)
+        self.timer_list.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.timer_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.timer_list.bind("<Double-Button-1>", lambda e: self.on_edit_timer())
 
         def btn(parent, text, cmd, bg="#334155"):
             return tk.Button(parent, text=text, bg=bg, fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=10, pady=4,
                              cursor="hand2", command=cmd)
+        row = tk.Frame(box, bg="#1e293b")
+        row.pack(fill=tk.X, pady=(8, 0))
+        btn(row, "➕ Add timer…", self.on_add_timer, "#2563eb").pack(side=tk.LEFT)
+        btn(row, "✏️ Edit…", self.on_edit_timer).pack(side=tk.LEFT, padx=4)
+        btn(row, "⏯ On / off", self.on_toggle_timer).pack(side=tk.LEFT)
+        btn(row, "🗑 Delete", self.on_delete_timer, "#991b1b").pack(side=tk.LEFT, padx=4)
+        btn(row, "🌙 Quick: off every night at 23:00", self.on_quick_night).pack(side=tk.LEFT, padx=(16, 0))
+        btn(row, "⏫ Send all to the cube", self.on_send_all_timers, "#10b981").pack(side=tk.RIGHT)
+        tk.Label(box, text="Each change is sent straight away. 'Send all' re-sends every timer (for a reset or new cube).",
+                 font=("Segoe UI", 8), fg="#94a3b8", bg="#1e293b").pack(anchor=tk.W, pady=(6, 0))
+        self._refresh_timer_list()
 
-        night = tk.Frame(self.tab_sched, bg="#1e293b", padx=15, pady=12)
-        night.pack(fill=tk.X, pady=(0, 10))
-        row, self.off_h, self.off_m = time_row(night, "🌙 Turn OFF every night at", *cfg.get("off", (23, 0)))
-        btn(row, "Save", self.on_save_night, "#10b981").pack(side=tk.LEFT, padx=(16, 4))
-        btn(row, "Remove", self.on_remove_night, "#991b1b").pack(side=tk.LEFT)
+    def _refresh_timer_list(self):
+        self.timer_list.delete(0, tk.END)
+        for t in self._timers():
+            self.timer_list.insert(tk.END, self._timer_text(t))
 
-        morning = tk.Frame(self.tab_sched, bg="#1e293b", padx=15, pady=12)
-        morning.pack(fill=tk.X)
-        row, self.on_h, self.on_m = time_row(morning, "☀️ Turn back ON every morning at", *cfg.get("on", (7, 0)))
-        btn(row, "Save", self.on_save_morning, "#10b981").pack(side=tk.LEFT, padx=(16, 4))
-        btn(row, "Remove", self.on_remove_morning, "#991b1b").pack(side=tk.LEFT)
-        self.on_kind = tk.StringVar(value=cfg.get("kind", "lamp"))
-        for val, txt in (("lamp", "with the Lamp tab's colour and brightness"),
-                         ("anim", "with the animation in the 📁 Files preview (e.g. a preset you just played)")):
-            tk.Radiobutton(morning, text=txt, variable=self.on_kind, value=val, bg="#1e293b", fg="#e2e8f0",
-                           selectcolor="#0f172a", activebackground="#1e293b", font=("Segoe UI", 9)).pack(anchor=tk.W)
-        tk.Label(morning, text="It stays on until the night-off time.", font=("Segoe UI", 8), fg="#94a3b8",
-                 bg="#1e293b").pack(anchor=tk.W, pady=(4, 0))
+    def _selected_timer(self):
+        sel = self.timer_list.curselection()
+        timers = self._timers()
+        return (sel[0], timers) if sel and sel[0] < len(timers) else (None, timers)
 
-        tk.Label(self.tab_sched, text="The cube can't report which timers it holds, so this tab shows what the app last saved.",
-                 font=("Segoe UI", 9), fg="#94a3b8", bg="#0f172a").pack(anchor=tk.W, pady=(12, 4))
-        tk.Label(self.tab_sched, wraplength=980, justify=tk.LEFT, font=("Segoe UI", 9), fg="#94a3b8", bg="#0f172a",
-                 text="The morning-on timer uses the brightness from the ☀ slider and follows it when you change it later.").pack(anchor=tk.W)
+    def on_add_timer(self):
+        self._timer_dialog(None)
 
-    def _hm(self, hv, mv):
-        h, m = max(0, min(23, int(hv.get()))), max(0, min(59, int(mv.get())))
-        return h, m
+    def on_edit_timer(self):
+        i, timers = self._selected_timer()
+        if i is not None:
+            self._timer_dialog(timers[i])
 
-    def _save_sched(self, **extra):
-        sc = read_config(self.client.config_file).get("schedule", {})
-        sc.update({"off": list(self._hm(self.off_h, self.off_m)), "on": list(self._hm(self.on_h, self.on_m)),
-                   "kind": self.on_kind.get()}, **extra)
-        update_config(self.client.config_file, schedule=sc)
-
-    def on_save_night(self, enabled=True):
-        try:
-            h, m = self._hm(self.off_h, self.off_m)
-        except ValueError:
+    def on_toggle_timer(self):
+        i, timers = self._selected_timer()
+        if i is None:
             return
-        self._save_sched()
-        pkt = TittleClient.build_switch_off_timer(self.NIGHT_TIMER_ID, h, m, EVERY_DAY, enabled)
-        self.client.send_timer(pkt, f"off at {h:02d}:{m:02d} every day" if enabled else "night-off removed")
+        timers[i]["enabled"] = not timers[i].get("enabled", True)
+        self._save_timers(timers)
+        self.client.send_timers([self._timer_packet(timers[i])])
 
-    def on_remove_night(self):
-        self.on_save_night(enabled=False)
-
-    def on_save_morning(self, enabled=True):
-        try:
-            start, end = self._hm(self.on_h, self.on_m), self._hm(self.off_h, self.off_m)
-        except ValueError:
+    def on_delete_timer(self):
+        i, timers = self._selected_timer()
+        if i is None:
             return
-        self._save_sched(morning_enabled=enabled, intensity=self.cur_intensity, rgb=[self.cur_r, self.cur_g, self.cur_b],
-                         anim_id=(self.current.anim_id or content_anim_id(self.current.frames))
-                         if (self.on_kind.get() == "anim" and self.current is not None) else None)
-        label = f"on at {start[0]:02d}:{start[1]:02d} every day" if enabled else "morning-on removed"
-        if self.on_kind.get() == "anim" and self.current is not None:
-            a = self.current
-            aid = a.anim_id if a.anim_id else content_anim_id(a.frames)
-            interval = a.raw_interval if (a.anim_id and a.raw_interval is not None) else \
-                TittleClient.interval_byte(OPCODE_MOOD, a.interval_ms)
-            pkt = TittleClient.build_animation_timer(self.MORNING_TIMER_ID, start, end, len(a), interval, aid,
-                                                     a.version, self.cur_intensity, EVERY_DAY, enabled)
-            self.client.send_timer(pkt, f"{label} with '{a.name}'", frames=a.frames if enabled else None,
-                                   raw_binary=a.raw_binary if enabled else None)
-        else:
-            pkt = TittleClient.build_lamp_timer(self.MORNING_TIMER_ID, start, end,
-                                                (self.cur_r, self.cur_g, self.cur_b), self.cur_intensity, EVERY_DAY, enabled)
-            self.client.send_timer(pkt, label)
+        t = timers.pop(i)
+        self._save_timers(timers)
+        self.client.send_timers([self._timer_packet(t, enabled=False)])     # the cube forgets it when it is disabled
 
-    def on_remove_morning(self):
-        self.on_save_morning(enabled=False)
+    def on_quick_night(self):
+        timers = self._timers()
+        t = next((x for x in timers if x.get("action") == "off"), None)
+        if t is None:
+            t = {"id": self._new_timer_id(timers), "action": "off"}
+            timers.append(t)
+        t.update(enabled=True, start=[23, 0], end=[23, 0], days=EVERY_DAY)
+        self._save_timers(timers)
+        self.client.send_timers([self._timer_packet(t)])
+
+    def on_send_all_timers(self):
+        timers = self._timers()
+        if timers:
+            self.client.send_timers([self._timer_packet(t) for t in timers])
+
+    @staticmethod
+    def _new_timer_id(timers):
+        return max([1000] + [int(t.get("id", 0)) for t in timers]) + 1
+
+    def _timer_dialog(self, timer):
+        """Add or edit one timer: what it does, when, and on which days."""
+        new = timer is None
+        t = dict(timer or {"action": "mood", "enabled": True, "start": [18, 0], "end": [23, 0], "days": EVERY_DAY,
+                           "rgb": [self.cur_r or 255, self.cur_g or 160, self.cur_b or 60],
+                           "intensity": self.cur_intensity, "follow": True})
+        win = tk.Toplevel(self.root)
+        win.title("Add timer" if new else "Edit timer")
+        win.configure(bg="#1e293b", padx=16, pady=14)
+        win.transient(self.root)
+        win.geometry(f"+{self.root.winfo_rootx() + 120}+{self.root.winfo_rooty() + 140}")
+        win.after(50, lambda: win.winfo_exists() and win.grab_set())
+        lab = lambda p, txt: tk.Label(p, text=txt, font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b")
+
+        r = tk.Frame(win, bg="#1e293b"); r.pack(anchor=tk.W)
+        lab(r, "What:").pack(side=tk.LEFT)
+        act = tk.StringVar(value=t.get("action", "mood"))
+        for k, txt in self.TIMER_ACTIONS.items():
+            tk.Radiobutton(r, text=txt, variable=act, value=k, bg="#1e293b", fg="#e2e8f0", selectcolor="#0f172a",
+                           activebackground="#1e293b", font=("Segoe UI", 9),
+                           command=lambda: show_parts()).pack(side=tk.LEFT)
+
+        def time_row(parent, text, hm):
+            row = tk.Frame(parent, bg="#1e293b")
+            lab(row, text).pack(side=tk.LEFT)
+            hv, mv = tk.StringVar(value=f"{hm[0]:02d}"), tk.StringVar(value=f"{hm[1]:02d}")
+            for var, top in ((hv, 23), (mv, 59)):
+                tk.Spinbox(row, from_=0, to=top, textvariable=var, width=3, format="%02.0f", wrap=True,
+                           font=("Consolas", 11), bg="#0f172a", fg="#38bdf8", buttonbackground="#334155").pack(side=tk.LEFT)
+            return row, hv, mv
+        start_row, sh, sm = time_row(win, "Start at ", t.get("start", [18, 0]))
+        start_row.pack(anchor=tk.W, pady=(8, 0))
+        end_row, eh, em = time_row(win, "Until      ", t.get("end", [23, 0]))
+        end_row.pack(anchor=tk.W, pady=(4, 0))
+
+        days_row = tk.Frame(win, bg="#1e293b"); days_row.pack(anchor=tk.W, pady=(8, 0))
+        lab(days_row, "Days:").pack(side=tk.LEFT)
+        day_vars = []
+        d0 = t.get("days") or EVERY_DAY
+        for i, n in enumerate(self.DAY_NAMES):
+            v = tk.BooleanVar(value=bool(d0 & (1 << i)))
+            day_vars.append(v)
+            tk.Checkbutton(days_row, text=n, variable=v, bg="#1e293b", fg="#e2e8f0", selectcolor="#0f172a",
+                           activebackground="#1e293b", font=("Segoe UI", 9)).pack(side=tk.LEFT)
+
+        # lamp colour
+        lamp_row = tk.Frame(win, bg="#1e293b")
+        rgb = list(t.get("rgb", [255, 160, 60]))
+        sw = tk.Label(lamp_row, text="      ", bg="#%02x%02x%02x" % tuple(rgb))
+
+        def pick():
+            c = colorchooser.askcolor(color="#%02x%02x%02x" % tuple(rgb), parent=win)
+            if c and c[0]:
+                rgb[:] = [int(v) for v in c[0]]
+                sw.configure(bg="#%02x%02x%02x" % tuple(rgb))
+        lab(lamp_row, "Colour:").pack(side=tk.LEFT)
+        sw.pack(side=tk.LEFT, padx=6)
+        tk.Button(lamp_row, text="Pick…", command=pick, bg="#334155", fg="white", bd=0, padx=8).pack(side=tk.LEFT)
+
+        # preset
+        mood_row = tk.Frame(win, bg="#1e293b")
+        choices = [(f"{g} · {a.name}", {"anim_id": a.anim_id, "version": a.version, "name": a.name})
+                   for g, a in self.stock if a.raw_binary or len(a) <= 200]
+        for p in self._saved_presets():
+            if self._stock_by_id(p["id"], p["version"]) is None:
+                choices.append((f"Saved · {p['name']}", {"anim_id": p["id"], "version": p["version"], "name": p["name"]}))
+        names = [c[0] for c in choices]
+        cur = t.get("preset", {})
+        cur_name = next((n for n, c in choices if c["anim_id"] == cur.get("anim_id")
+                         and c["version"] == cur.get("version")), names[0] if names else "")
+        pv = tk.StringVar(value=cur_name)
+        lab(mood_row, "Preset:").pack(side=tk.LEFT)
+        cb = ttk.Combobox(mood_row, textvariable=pv, values=names, width=40, state="readonly")
+        cb.pack(side=tk.LEFT, padx=6)
+
+        # clock face
+        clock_row = tk.Frame(win, bg="#1e293b")
+        cf = t.get("clock", {})
+        cid = tk.StringVar(value=str(cf.get("id", getattr(self, "clock_face_var", tk.StringVar(value="1")).get())))
+        cver = tk.StringVar(value=str(cf.get("version", 1)))
+        lab(clock_row, "Clock face ID").pack(side=tk.LEFT)
+        tk.Entry(clock_row, textvariable=cid, width=7).pack(side=tk.LEFT, padx=4)
+        lab(clock_row, "version").pack(side=tk.LEFT)
+        tk.Entry(clock_row, textvariable=cver, width=4).pack(side=tk.LEFT, padx=4)
+        lab(clock_row, "(a face the cube already holds)").pack(side=tk.LEFT)
+
+        bright_row = tk.Frame(win, bg="#1e293b")
+        lab(bright_row, "Brightness").pack(side=tk.LEFT)
+        bv = tk.IntVar(value=t.get("intensity", self.cur_intensity))
+        tk.Scale(bright_row, from_=10, to=255, orient=tk.HORIZONTAL, variable=bv, length=200, showvalue=False,
+                 bg="#1e293b", highlightthickness=0, troughcolor="#0f172a").pack(side=tk.LEFT, padx=6)
+        follow = tk.BooleanVar(value=bool(t.get("follow", True)))
+        tk.Checkbutton(bright_row, text="follow the ☀ slider", variable=follow, bg="#1e293b", fg="#e2e8f0",
+                       selectcolor="#0f172a", activebackground="#1e293b", font=("Segoe UI", 9)).pack(side=tk.LEFT)
+
+        parts = {"lamp": [lamp_row], "mood": [mood_row], "clock": [clock_row]}
+
+        def show_parts():
+            for w in (lamp_row, mood_row, clock_row, bright_row, end_row):
+                w.pack_forget()
+            a = act.get()
+            start_row.children[list(start_row.children)[0]].configure(text="At       " if a == "off" else "Start at ")
+            if a != "off":
+                end_row.pack(anchor=tk.W, pady=(4, 0), after=start_row)
+                for w in parts.get(a, []):
+                    w.pack(anchor=tk.W, pady=(8, 0), before=buttons)
+                bright_row.pack(anchor=tk.W, pady=(8, 0), before=buttons)
+
+        def save():
+            try:
+                st = [max(0, min(23, int(sh.get()))), max(0, min(59, int(sm.get())))]
+                en = [max(0, min(23, int(eh.get()))), max(0, min(59, int(em.get())))]
+            except ValueError:
+                messagebox.showerror("Time", "Please enter the times as numbers.", parent=win)
+                return
+            days = sum(1 << i for i, v in enumerate(day_vars) if v.get())
+            if not days:
+                messagebox.showerror("Days", "Tick at least one day.", parent=win)
+                return
+            t.update(action=act.get(), start=st, end=en if act.get() != "off" else st, days=days, rgb=rgb,
+                     intensity=int(bv.get()), follow=bool(follow.get()), enabled=True)
+            if act.get() == "mood":
+                c = dict(choices).get(pv.get())
+                if not c:
+                    messagebox.showerror("Preset", "Choose a preset.", parent=win)
+                    return
+                t["preset"] = c
+            if act.get() == "clock":
+                try:
+                    t["clock"] = {"id": int(cid.get()), "version": int(cver.get())}
+                except ValueError:
+                    messagebox.showerror("Clock", "The clock face ID and version are numbers.", parent=win)
+                    return
+            timers = self._timers()
+            if new:
+                t["id"] = self._new_timer_id(timers)
+                timers.append(t)
+            else:
+                timers = [t if x.get("id") == t.get("id") else x for x in timers]
+            self._save_timers(timers)
+            self.client.send_timers([self._timer_packet(t)])
+            win.destroy()
+
+        buttons = tk.Frame(win, bg="#1e293b")
+        buttons.pack(anchor=tk.E, pady=(14, 0))
+        tk.Button(buttons, text="Save to the cube", command=save, bg="#10b981", fg="white", bd=0, padx=12, pady=4,
+                  font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        tk.Button(buttons, text="Cancel", command=win.destroy, bg="#334155", fg="white", bd=0, padx=12, pady=4,
+                  font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=6)
+        show_parts()
 
     # --------------------------------------------------------------------------
     # TAB 9: RAW PACKET DEBUG LOG
@@ -3855,7 +4446,27 @@ class TittleDesktopApp:
         for tag, color in (("rx", "#4ade80"), ("err", "#f87171"), ("ok", "#a3e635")):
             self.log_text.tag_configure(tag, foreground=color)
 
+    def on_rename_cube(self):
+        name = self.cube_name.get().strip()
+        raw = name.encode("utf-8")
+        if not name or len(raw) > 30:
+            messagebox.showinfo("Rename", "Type a name of 1 to 30 letters.")
+            return
+        update_config(self.client.config_file, cube_name=name)
+        self._bg(lambda: self.client.send_packet(bytes([0x70, 0x02]) + raw + b"\x00\r\n"))
+        self.client.log(f"[*] Renaming the cube to '{name}'")
+
     def _init_settings_tab(self):
+        nm = tk.Frame(self.tab_settings, bg="#0f172a")
+        nm.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+        tk.Label(nm, text="Cube name:", font=("Segoe UI", 9, "bold"), fg="#cbd5e1", bg="#0f172a").pack(side=tk.LEFT)
+        self.cube_name = tk.StringVar(value=read_config(self.client.config_file).get("cube_name", ""))
+        tk.Entry(nm, textvariable=self.cube_name, width=20, bg="#020617", fg="#38bdf8", insertbackground="white",
+                 bd=1).pack(side=tk.LEFT, padx=6)
+        tk.Button(nm, text="Rename the cube", bg="#334155", fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=10,
+                  pady=3, cursor="hand2", command=self.on_rename_cube).pack(side=tk.LEFT)
+        tk.Label(nm, text="  The name other apps see when they find the cube (official app: 70 02).",
+                 font=("Segoe UI", 8), fg="#94a3b8", bg="#0f172a").pack(side=tk.LEFT)
         tk.Label(self.tab_settings, text="Cube orientation", font=("Segoe UI", 11, "bold"), fg="#f8fafc",
                  bg="#0f172a").pack(anchor=tk.W)
         tk.Label(self.tab_settings, wraplength=950, justify=tk.LEFT, font=("Segoe UI", 9), fg="#cbd5e1", bg="#0f172a",
@@ -4193,12 +4804,25 @@ class TittleDesktopApp:
 
     # ---------- preview ----------
     def set_current(self, anim):
+        attach_preview(anim, self.previews)
         self.current = anim
         self.preview_frame = 0
         self.anim_interval.set(anim.interval_ms)
         self.anim_opcode.set(anim.opcode)
-        self.preview_title.configure(text=f"Preview: {anim.name} · {len(anim)} frame(s)")
+        if anim.raw_binary:
+            what = ("on-cube program, emulated preview (speed approximate)" if anim.preview_frames
+                    else "on-cube program, no preview available")
+        else:
+            what = f"{len(anim)} frame(s)"
+        self.preview_title.configure(text=f"Preview: {anim.name} · {what}")
+        for lbl in getattr(self, "preview_captions", []):
+            lbl.configure(text=f"{anim.name} · {what}")
         self._restart_preview()
+
+    def _preview_ms(self):
+        if self.current is not None and self.current.preview_frames:
+            return self.current.preview_ms
+        return self._int(self.anim_interval, 100, 8, 2000)
 
     def _restart_preview(self):
         if self.preview_job:
@@ -4206,12 +4830,12 @@ class TittleDesktopApp:
             self.preview_job = None
         self.render_preview()
         if self.preview_playing:
-            self.preview_job = self.root.after(self._int(self.anim_interval, 100, 8, 2000), self._tick)
+            self.preview_job = self.root.after(self._preview_ms(), self._tick)
 
     def _tick(self):
         self.preview_job = None
         if self.current and self.preview_playing:
-            self.preview_frame = (self.preview_frame + 1) % len(self.current)
+            self.preview_frame = (self.preview_frame + 1) % len(self.current.shown_frames)
             self.render_preview()
             self.preview_job = self.root.after(self._int(self.anim_interval, 100, 8, 2000), self._tick)
 
@@ -4224,7 +4848,7 @@ class TittleDesktopApp:
         if self.current:
             if self.preview_playing:
                 self.toggle_preview()
-            self.preview_frame = (self.preview_frame + d) % len(self.current)
+            self.preview_frame = (self.preview_frame + d) % len(self.current.shown_frames)
             self.render_preview()
 
     def _make_cube_view(self, parent, W=320, H=330):
@@ -4243,25 +4867,52 @@ class TittleDesktopApp:
         if not hasattr(self, "cube_views"):
             self.cube_views = []
         self.cube_views.append((canvas, items))
+        self._views_changed = True
         return canvas
+
+    def _preview_panel(self, parent, hint="Click a preset to preview it here. Play sends it to the cube."):
+        """A cube preview beside a preset list: shows whatever is in the preview (same as the Files tab)."""
+        box = tk.Frame(parent, bg="#1e293b", padx=8, pady=8)
+        cap = tk.Label(box, text="", font=("Segoe UI", 9, "bold"), fg="#38bdf8", bg="#1e293b", wraplength=300,
+                       justify=tk.LEFT)
+        cap.pack(anchor=tk.W)
+        if not hasattr(self, "preview_captions"):
+            self.preview_captions = []
+        self.preview_captions.append(cap)
+        self._make_cube_view(box, 300, 300).pack(pady=4)
+        tk.Label(box, text=hint, font=("Segoe UI", 8), fg="#94a3b8", bg="#1e293b", wraplength=300,
+                 justify=tk.LEFT).pack(anchor=tk.W)
+        play = tk.Button(box, text="⚡ Play on Cube", bg="#10b981", fg="white", font=("Segoe UI", 9, "bold"), bd=0,
+                         padx=10, pady=4, cursor="hand2", command=self.on_play_current)
+        play.pack(anchor=tk.W, pady=(6, 0))
+        return box
 
     def render_preview(self):
         if not self.current or not getattr(self, "cube_views", None):
             return
-        frame = self.current.frames[self.preview_frame % len(self.current)]
+        frames = self.current.shown_frames
+        frame = frames[self.preview_frame % len(frames)]
         layer = self.layer_var.get()
         only_z = None if layer == "All" else int(layer)
+        last = getattr(self, "_last_fills", None)
+        if last is None or len(last) != 512:
+            last = self._last_fills = [None] * 512
+        g = LED_GAMMA
         for idx in range(512):
-            r, g, b = frame[idx * 3], frame[idx * 3 + 1], frame[idx * 3 + 2]
+            r, gr, b = frame[idx * 3], frame[idx * 3 + 1], frame[idx * 3 + 2]
             if only_z is not None and idx // 64 != only_z:
                 fill = "#0b1220"
-            elif r or g or b:
-                fill = "#%02x%02x%02x" % (r, g, b)
+            elif r or gr or b:
+                fill = "#%02x%02x%02x" % (g[r], g[gr], g[b])   # LEDs make dim values look brighter than a screen does
             else:
                 fill = "#1e293b" if (idx // 8) % 8 < 4 else "#162033"
+            if fill == last[idx] and not getattr(self, "_views_changed", False):
+                continue
+            last[idx] = fill
             for canvas, items in self.cube_views:
                 canvas.itemconfig(items[idx], fill=fill)
-        self.frame_lbl.configure(text=f"frame {self.preview_frame % len(self.current) + 1}/{len(self.current)}")
+        self._views_changed = False
+        self.frame_lbl.configure(text=f"frame {self.preview_frame % len(frames) + 1}/{len(frames)}")
 
     def on_click_sniff(self):
         ip = self.ip_entry.get().strip()

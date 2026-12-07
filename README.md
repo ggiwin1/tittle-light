@@ -28,9 +28,10 @@ shows the cube's IP.
 | Tab | What it does |
 | --- | --- |
 | 💡 Lamp | Any solid colour. The red **Off** button is at the top, next to the ☀ **brightness** slider, which works for everything the cube is showing. |
+| ⭐ Stock Presets | **All 138 original presets**, built in: Mood, Soothe, Game, Expression, Festive, Food & Drinks, Weather, Others and Constellations, plus new *Native (Experimental)* ones. Click to preview, double-click to play. Also **🌦 Weather mode**. |
 | 🎨 Look-alikes | Fireplace, Wave, Rain, Snow, Sparkle, Fireworks, Vortex, plus Sunset, Constellation, Snow Globe and Confetti (names from the original Indiegogo campaign). These are **not** the real originals, only look-alikes (see "Original animations" below). |
 | ✨ 3D Presets | New 3D effects (not originals): Tesseract, Fairies, Jellyfish, DNA, Matrix Rain, Acoustic Ripple, Aurora, Lava Lamp, Spiral Galaxy, Heartbeat, Warp Speed, Plasma, Bouncing Balls, Rainbow Spin. |
-| ⏰ Schedule | Turns the cube **off every night** and **back on every morning**. The timer is saved on the cube, so it works with the app closed. |
+| ⏰ Schedule | Timers like the official app's: turn off, lamp colour, a preset or the clock, at set times on chosen weekdays. They're saved on the cube and run on its own clock, so they work with the app closed. |
 | 🖼️ Preset Generator | Turns a photo into a light mode directly, or has any AI (ChatGPT, Gemini, Claude…) design one from your idea in words, with or without a picture. |
 | 📁 Files | Opens animations from the web editor (`.json`, `.bin`) and MagicaVoxel `.vox` files, and saves them as JSON. |
 | ♻️ Originals | Tools for finding the original animations (see below). |
@@ -47,8 +48,9 @@ The Debug log shows how long each upload took.
 
 ## Original animations
 
-The official moods and emojis were never inside the phone app. It downloaded them from the
-Tittle server, which is now shut down. Two places may still have them:
+**They're back:** all 138 original moods and emojis are built into the app (⭐ Stock Presets), taken
+from the Tittle server, which still answered in December 2026. The tools below are only needed for
+anything else the cube or an old phone may hold:
 
 1. **The cube.** In ♻️ Originals, press **What is it playing now?**. If the cube is playing
    an old mood, this shows the mood's number, and **Play stored** brings it back. **Scan**
@@ -66,6 +68,8 @@ Tittle server, which is now shut down. Two places may still have them:
 
 ## Other things in this kit
 
+- `native/`: the source of the new on-cube presets, and how to make more (needs `pip install ziglang unicorn`).
+- `cloud-tools/`: the cloud dump script, the emulator of the cube's programs and the script that bundles the stock presets.
 - `image-tool/`: the picture tool on its own (`python tittle_image.py`, needs `pip install
   pillow`), plus `AI_PROMPT.md`, the text to paste into any AI to design a new light mode.
   The desktop app's 🖼️ Preset Generator tab does the same thing.
@@ -95,7 +99,7 @@ most of these false alarms. The old single-file `.exe` from r6 is the one Defend
 
 ## Good to know
 
-- The window title shows the app version. This kit is **2026.11.11-r14**. See `CHANGELOG.md` for what changed in each version. If you see no ⏰ Schedule tab,
+- The window title shows the app version. This kit is **2026.12.07-r16**. See `CHANGELOG.md` for what changed in each version. If you see no ⏰ Schedule tab,
   you are running an older copy: delete it and use the one in this kit.
 - Nothing here has been tested on a real cube yet, only on a simulator. If something
   misbehaves, the 🔍 Debug tab shows what the cube replied.
