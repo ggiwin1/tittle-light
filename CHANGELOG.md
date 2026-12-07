@@ -2,6 +2,33 @@
 
 The version is shown in the desktop app's window title. Newest first.
 
+## 2026.12.07-r16
+
+- **⭐ Stock Presets tab: all 138 original presets are built in.** Nothing to import any more. They are
+  grouped like the old app (Mood, Soothe, Game, Expression, Festive, Food & Drinks, Weather, Others,
+  Constellations). Click to preview, double-click or Play to send. Saved presets that are built in are
+  re-sent in full if the cube has lost them. The tray menu has *Stock moods* too.
+- **Previews of the on-cube programs.** The stock moods are small programs that run on the cube, so the
+  app now simulates them (an emulator of the cube's processor, `cloud-tools/tittle_emu.py`) and ships
+  the result. 121 of the 126 programs preview; the speed is approximate. Previews now also look like the
+  LEDs do: dim colours show up as on the cube instead of as black.
+- **Preview before you play** on the Look-alikes and 3D Presets tabs: click a card to see it, Play to send.
+- **New native presets (Experimental):** Aurora, Campfire, Fireflies and Plasma Flow are real on-cube
+  programs made the same way as the originals (`native/`). They were checked in the emulator only, so if
+  the cube freezes, unplug it for a few seconds.
+- **Nicer generated presets.** The Preset Generator now draws moving shapes smoothly between voxels, keeps
+  dark shades, adds a soft glow and uses softer brightness and more frames (72 at 50 ms instead of 40 at
+  80 ms). New **Light formula** style: the AI writes a colour formula for every voxel (like the stock
+  moods) instead of an 8x8 sprite, so it fills the whole cube.
+- **Schedule works like the official app:** any number of timers, each for chosen weekdays, that turn the
+  cube off, show a lamp colour, play a preset (stock, native or saved) or show the clock between two times.
+  They're stored and run by the cube on its own clock. The old night-off and morning-on timers move into
+  the list automatically.
+- **🌦 Weather mode** (Stock Presets tab): plays the stock weather animation for the weather in your town,
+  updated every 30 minutes while the app is open (free weather from open-meteo.com).
+- **Rename the cube** (Settings).
+- Fixed: importing a cloud dump's preset pack failed on the on-cube programs.
+
 ## 2026.12.07-r15
 
 - **Stock presets are back:** app.tittlelight.com still serves them. New `cloud-tools/tittle_cloud_dump.py`
