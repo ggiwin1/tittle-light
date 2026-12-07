@@ -2,6 +2,17 @@
 
 The version is shown in the desktop app's window title. Newest first.
 
+## 2026.12.07-r15
+
+- **Stock presets from the Tittle cloud:** app.tittlelight.com still answers (login works), so the
+  presets may still be downloadable. New `cloud-tools/tittle_cloud_dump.py` logs in like the phone app
+  and saves every mood and emoji the server still has, plus a preset pack for the desktop app.
+- **Import a cloud dump** (♻ Originals): *📂 Open copied folder…* reads a TittleDump folder, and
+  *📂 One database…* now also opens a `.json` dump. Moods and emojis keep their original name, ID,
+  version and timing.
+- **Patched Android app:** `android-patch/` builds a test version of the official app that finds the
+  cube without a reset and can dump the presets. See its README.
+
 ## 2026.11.11-r14
 
 - **Old Tittle app on a Mac:** new `MAC_GUIDE.md` explains where an Apple Silicon Mac keeps the iPhone

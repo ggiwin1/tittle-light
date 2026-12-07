@@ -89,7 +89,7 @@ if getattr(sys, "frozen", False):   # packaged .exe / .app: keep settings in the
 else:
     CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tittle_config.json")
 
-APP_VERSION = "2026.11.11-r14"
+APP_VERSION = "2026.12.07-r15"
 FRAME_BYTES = 512 * 3
 OPCODE_PAINT = 0x90
 OPCODE_MOOD = 0x50
@@ -2183,11 +2183,87 @@ def generic_sqlite_animations(path):
         con.close()
 
 
+def _cloud_frame(data):
+    """One frame from the Tittle cloud API: JSON {"index": [r, g, b, 1]} in the cube's byte order."""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data or "{}")
+        except Exception:
+            return None
+    if not isinstance(data, dict):
+        return None
+    buf = bytearray(FRAME_BYTES)
+    for k, rgb in data.items():
+        try:
+            i = int(k)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= i < 512 and isinstance(rgb, (list, tuple)) and len(rgb) >= 3:
+            buf[i * 3:i * 3 + 3] = bytes(clamp(c) for c in rgb[:3])
+    return buf
+
+
+def cloud_animations_from_json(obj):
+    """Presets dumped from app.tittlelight.com, by tittle_cloud_dump.py or the patched Android app:
+    - a raw API reply {"animations": [{id, name, version, group_id, time_interval, frames: [{frame_order, data}]}]}
+    - a pack {"format": "tittle-animation-pack", "animations": [tittle-animation objects with anim_id etc.]}
+    Returns None when obj is neither, so other readers can try."""
+    if not isinstance(obj, dict) or not isinstance(obj.get("animations"), list):
+        return None
+    items = [a for a in obj["animations"] if isinstance(a, dict)]
+    if obj.get("format") == "tittle-animation-pack":
+        out = []
+        for a in items:
+            frames = []
+            for fr in a.get("frames") or []:
+                try:
+                    frames.append(_parse_frame(fr))
+                except Exception:
+                    pass
+            if str(a.get("frame_order", obj.get("frame_order", ""))).lower() == "device":
+                frames = [from_device(f) for f in frames]
+            blob = None
+            if a.get("raw_binary_b64"):
+                try:
+                    blob = base64.b64decode(a["raw_binary_b64"])
+                except Exception:
+                    blob = None
+            if not frames and blob:
+                frames = [from_device(f) for f in (frames_from_blob(blob) or [])]
+            if not frames and not blob:
+                continue
+            out.append(Animation(str(a.get("name") or a.get("anim_id"))[:60], frames,
+                                 interval_ms=a.get("interval_ms", 100), intensity=a.get("intensity", 255),
+                                 opcode=_parse_opcode(a.get("opcode", OPCODE_MOOD)),
+                                 anim_id=a.get("anim_id"), version=a.get("anim_version") or 1,
+                                 raw_interval=a.get("raw_interval"), raw_binary=blob))
+        return out
+    if not items or not any("frames" in a or "time_interval" in a for a in items):
+        return None
+    out = []
+    for a in items:
+        fr = sorted((f for f in a.get("frames") or [] if isinstance(f, dict)),
+                    key=lambda f: f.get("frame_order") or 0)
+        frames = [x for x in (_cloud_frame(f.get("data")) for f in fr) if x]
+        if not frames:
+            continue
+        mood = a.get("group_id") == 1 or a.get("animation_type") == 1
+        ti = a.get("time_interval") or 50
+        out.append(Animation(f"{'Mood' if mood else 'Emoji'} · {a.get('name') or a.get('id')}"[:60],
+                             [from_device(f) for f in frames], interval_ms=ti * 10, intensity=255,
+                             opcode=OPCODE_MOOD if mood else 0x20, anim_id=a.get("id"),
+                             version=a.get("version") or 1, raw_interval=ti & 0xFF))
+    return out
+
+
 def _anims_from_json(obj, label, depth=0):
     """A downloaded animation is probably JSON with a name/ID/version/interval and a list of frames.
     Keep that information when it's there; a list of such objects gives one animation each."""
     if depth > 3:
         return []
+    cloud = cloud_animations_from_json(obj)
+    if cloud is not None:
+        return cloud
     if isinstance(obj, list) and obj and all(isinstance(x, dict) for x in obj[:5]):
         out = []
         for x in obj:
@@ -2251,6 +2327,9 @@ def _json_anims_in_sqlite(path):
 def animations_from_files(files):
     """Try every file (SQLite, JSON, plist, raw) for animations. files = [(label, path)]."""
     animations, notes = [], []
+    # Preset packs (tittle_presets.json from a cloud dump) first: they know mood vs emoji for sure,
+    # so they win over the raw API replies dumped next to them when duplicates are removed.
+    files = sorted(files, key=lambda lp: 0 if "tittle_presets" in os.path.basename(lp[1]).lower() else 1)
     for label, p in files:
         try:
             with open(p, "rb") as f:
@@ -3522,13 +3601,17 @@ class TittleDesktopApp:
             self.on_play_stored()
 
     def on_open_db(self):
-        path = filedialog.askopenfilename(title="Open the Tittle app database",
-                                          filetypes=[("Tittle app database", "*.db *.sqlite *.sqlite3 *.store"),
+        path = filedialog.askopenfilename(title="Open the Tittle app database or a cloud dump",
+                                          filetypes=[("Tittle app database or cloud dump",
+                                                      "*.db *.sqlite *.sqlite3 *.store *.json"),
                                                      ("All files", "*.*")])
         if not path:
             return
         try:
-            anims, notes = load_app_database(path)
+            if path.lower().endswith(".json"):
+                anims, notes = animations_from_files([(os.path.basename(path), path)])
+            else:
+                anims, notes = load_app_database(path)
         except Exception as e:
             messagebox.showerror("Could not read database", str(e))
             return
