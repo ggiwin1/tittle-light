@@ -28,17 +28,37 @@ shows the cube's IP.
 | Tab | What it does |
 | --- | --- |
 | 💡 Lamp | Any solid colour. The red **Off** button is at the top, next to the ☀ **brightness** slider, which works for everything the cube is showing. |
-| ⭐ Stock Presets | **All 138 original presets**, built in: Mood, Soothe, Game, Expression, Festive, Food & Drinks, Weather, Others and Constellations, plus new *Native (Experimental)* ones. Click to preview, double-click to play. Also **🌦 Weather mode**. |
+| ⭐ Stock Presets | **All 138 original presets**, built in: Mood, Soothe, Game, Expression, Festive, Food & Drinks, Weather, Others and Constellations. Click to preview, double-click to play. Also **🌦 Weather mode**. |
+| 🧪 Experimental | New on-cube programs made by Claude and Chad the same way as the stock moods (Aurora, Campfire, Glowworms, Plasma Flow). Not part of the original set. |
 | 🎨 Look-alikes | Fireplace, Wave, Rain, Snow, Sparkle, Fireworks, Vortex, plus Sunset, Constellation, Snow Globe and Confetti (names from the original Indiegogo campaign). These are **not** the real originals, only look-alikes (see "Original animations" below). |
 | ✨ 3D Presets | New 3D effects (not originals): Tesseract, Fairies, Jellyfish, DNA, Matrix Rain, Acoustic Ripple, Aurora, Lava Lamp, Spiral Galaxy, Heartbeat, Warp Speed, Plasma, Bouncing Balls, Rainbow Spin. |
-| ⏰ Schedule | Timers like the official app's: turn off, lamp colour, a preset or the clock, at set times on chosen weekdays. They're saved on the cube and run on its own clock, so they work with the app closed. |
+| ⏰ Schedule | Timers like the official app's: turn off, lamp colour, a preset or the clock, at set times (12-hour AM/PM or 24-hour) on chosen weekdays. They're saved on the cube and run on its own clock, so they work with the app closed. |
 | 🖼️ Preset Generator | Turns a photo into a light mode directly, or has any AI (ChatGPT, Gemini, Claude…) design one from your idea in words, with or without a picture. |
 | 📁 Files | Opens animations from the web editor (`.json`, `.bin`) and MagicaVoxel `.vox` files, and saves them as JSON. |
 | ♻️ Originals | Tools for finding the original animations (see below). |
-| 🕒 Clock | **Live clock** (uses the computer's time; playing anything else stops it) in 12-hour (a purple bar on top means PM) or 24-hour time. The app draws the time and updates it every minute while the app is open, or a clock face the cube still has saved from the old app. |
-| 🎵 Music | Hidden unless ⚙ Settings → *Old app tools* is ticked. Starts a visualizer the cube still has saved from the old app, so it only works if the cube kept one. |
+| 🕒 Clock | **The cube's own clock faces** (they keep time by themselves, with the computer off), or the app-drawn **live clock** in 12-hour or 24-hour time. The faces come from a cloud dump: see "Clock faces and music visualizers" below. |
+| 🎵 Music | **Music visualizers** that run on the cube and listen with its own microphone, with a sensitivity slider. Same source as the clock faces. |
 | ⚙️ Settings | **Wi-Fi setup** for a new or reset cube (join its `Tittle-AP` network first). **Cube orientation:** if animations look tipped over, turned, upside down or mirrored, fix it here once. Each change shows a test pattern (blue floor, green wall facing you, red edge on the left). |
 | 🔍 Debug | Shows every message sent to and from the cube. If something doesn't work, press **📋 Copy log** and paste it to Chad, or **💾 Save log…** and send him the file. |
+
+### The 3D preview
+
+Every preset tab has a 3D preview of the cube: glowing LEDs in an acrylic box on its base, playing at the
+real speed. Drag it to turn it, scroll to zoom, and double-click to make it spin slowly. Only the preview
+on the tab you're looking at is drawn, so it stays smooth.
+
+### Remembering what's playing
+
+The app remembers what it sent. When it starts, it asks the cube what it's playing and shows the preset's
+name (stock, experimental, saved or one you made), and the brightness slider and the tray's **On** carry
+on with it.
+
+### Clock faces and music visualizers
+
+The official clock faces and music visualizers were downloads from the Tittle server, like the moods.
+Run `cloud-tools/tittle_cloud_dump.py` (r17 or newer saves them too), then in the 🕒 Clock or 🎵 Music tab
+press **📂 Import TittleDump folder…** and pick the `TittleDump-…` folder it made. The app keeps them for
+next time and sends a face or visualizer to the cube when the cube asks for it.
 
 ### Smoothness and speed
 

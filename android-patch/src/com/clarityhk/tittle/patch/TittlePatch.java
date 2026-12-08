@@ -57,7 +57,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Added to the official Tittle Light app (2.2.25) for Chad and Ben. Everything else in the app is
+ * Added to the official Tittle Light app (2.2.25) for Chad. Everything else in the app is
  * untouched. Two things live here:
  *  1. Find the cube on the network without resetting or re-pairing it, the way the desktop app
  *     does: a typed IP, the last IP that worked, the UDP 70 04 discovery packet, then a sweep of the

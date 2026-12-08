@@ -74,7 +74,7 @@ def check(blob, ticks=300):
 PRESETS = {
     "aurora":    (9101, 1, "Aurora", "Green-to-violet northern lights rippling over the top of the cube"),
     "campfire":  (9102, 1, "Campfire", "Embers and flickering flames rising from the floor, with sparks"),
-    "fireflies": (9103, 1, "Fireflies", "Warm glowing dots drifting and pulsing, leaving soft trails"),
+    "fireflies": (9103, 1, "Glowworms", "Warm glowing dots drifting and pulsing, leaving soft trails"),
     "plasma":    (9104, 1, "Plasma Flow", "Soft rainbow plasma flowing through the whole cube"),
 }
 
@@ -96,7 +96,7 @@ def main():
         aid, ver, title, desc = PRESETS[name]
         anims.append({"format": "tittle-animation", "version": 1, "name": title, "description": desc,
                       "interval_ms": 5000, "intensity": 255, "opcode": "0x50", "anim_id": aid, "anim_version": ver,
-                      "raw_interval": 244, "group_name": "Native (Experimental)", "group_kind": "Native",
+                      "raw_interval": 244, "group_name": "Experimental", "group_kind": "Native",
                       "raw_binary_b64": base64.b64encode(blob).decode(), "frames": 1})
     json.dump({"format": "tittle-animation-pack", "version": 1, "source": "native/ (made for Tittle by Claude and Chad)",
                "animations": anims}, open(os.path.join(out_dir, "native_presets.json"), "w"), indent=1)
