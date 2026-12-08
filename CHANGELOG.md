@@ -2,6 +2,30 @@
 
 The version is shown in the desktop app's window title. Newest first.
 
+## 2026.12.08-r17
+
+- **New 3D preview.** Every preview now shows the cube in 3D like the AI Studio version: glowing LEDs
+  (an opaque core plus a soft additive glow), the acrylic box, the 64 vertical wires and the base. Drag to
+  turn it, scroll to zoom, double-click to make it spin. It's drawn with Pillow, so there's nothing new to
+  install and the Windows and Mac builds stay the same kind of app.
+- **Previews play in real time.** They used to show one frame every 2 to 3 seconds: the preview waited the
+  preset's on-cube interval between frames instead of the preview's, and redrew every tab's preview each
+  frame. Now only the visible preview is drawn, and frames follow the clock.
+- **🧪 Experimental tab.** Our own on-cube programs moved out of ⭐ Stock Presets into their own tab (and tray
+  menu). *Fireflies* is now called **Glowworms**, so it isn't confused with the stock *Fairies*.
+- **Clock faces and music visualizers are back.** The 🕒 Clock and 🎵 Music tabs list the official faces and
+  visualizers, and the app sends one to the cube when the cube asks for it, the way the phone app did. They
+  come from a cloud dump: run the dump script again and press *📂 Import TittleDump folder…*. The Music tab
+  is always shown now, and timers can pick a clock face by name.
+- **The app remembers what's playing.** At start-up it asks the cube what it's showing and names it (stock,
+  experimental, saved or made in the app), and brightness and the tray's On carry on with it. Schedule-started
+  presets are named too.
+- **Schedule: 12-hour times with AM/PM** (the default; untick *12-hour times* for 24-hour).
+- **Drop-down menus look like drop-downs** (Preset Generator's Effect and Background, the preview's layer
+  choice, the timer's preset): an outlined box with an arrow button.
+- ⚙ Settings no longer has *Old app tools*.
+- Fixed: a weather lookup error showed nothing instead of the reason.
+
 ## 2026.12.07-r16
 
 - **⭐ Stock Presets tab: all 138 original presets are built in.** Nothing to import any more. They are
@@ -13,7 +37,7 @@ The version is shown in the desktop app's window title. Newest first.
   the result. 121 of the 126 programs preview; the speed is approximate. Previews now also look like the
   LEDs do: dim colours show up as on the cube instead of as black.
 - **Preview before you play** on the Look-alikes and 3D Presets tabs: click a card to see it, Play to send.
-- **New native presets (Experimental):** Aurora, Campfire, Fireflies and Plasma Flow are real on-cube
+- **New native presets (Experimental):** Aurora, Campfire, Fireflies (now Glowworms) and Plasma Flow are real on-cube
   programs made the same way as the originals (`native/`). They were checked in the emulator only, so if
   the cube freezes, unplug it for a few seconds.
 - **Nicer generated presets.** The Preset Generator now draws moving shapes smoothly between voxels, keeps
@@ -66,7 +90,7 @@ The version is shown in the desktop app's window title. Newest first.
   If a schedule turned it off or started something, the top bar says so, using the saved preset's
   name when it has one.
 - **Old app tools hidden:** the 🎵 Music tab and the clock's stored faces only work with content
-  from the old Tittle server, which Ben's cube doesn't have. They're now behind ⚙ Settings →
+  from the old Tittle server, which a cube normally doesn't have. They're now behind ⚙ Settings →
   *Old app tools* (off by default).
 - **Bigger Bouncing Balls** (soft balls about 3 LEDs across) and **brighter Plasma**.
 - Removed the outdated "not yet tried on a real cube" note from ⏰ Schedule.
@@ -112,10 +136,10 @@ The version is shown in the desktop app's window title. Newest first.
 - **4D Tesseract rebuilt:** it's now a real hypercube wireframe turning slowly in 4D, with soft
   lines. It changes about a third as much from frame to frame, so it no longer flickers.
 - **Saved presets show their name:** the top bar says *Playing 'Name'* instead of the ID.
-- **Scan finds more:** the defaults are now IDs 1 to 6000 and versions 1 to 6 (Ben's mood is
+- **Scan finds more:** the defaults are now IDs 1 to 6000 and versions 1 to 6 (the stored mood found on a real cube is
   ID 5284 version 4). The scan shows its progress and the time left, and adds every hit to
   ⭐ Saved presets. After **What is it playing now?** the range is set to the 1000 IDs around it.
-- **Timers:** the button is now *Ask the cube for its timers*. Ben's cube doesn't answer this
+- **Timers:** the button is now *Ask the cube for its timers*. Real cubes don't answer this
   question (the official app never asked it either), so it now gives up after 1.5 seconds and says
   so. The saved schedule still works: the cube confirms each timer when it's saved.
 
@@ -123,7 +147,7 @@ The version is shown in the desktop app's window title. Newest first.
 
 - **New ⚙️ Settings tab with cube orientation:** tilt forward 0/90/180/270°, turn 0/90/180/270°,
   upside down and mirror. Every change shows the test pattern on the cube right away and is
-  remembered. The default is the r8 layout that Ben confirmed, and *Reset to default* gets back to it.
+  remembered. The default is the r8 layout confirmed on a real cube, and *Reset to default* gets back to it.
 - **Sharp on high-DPI Windows screens:** both the Windows app and the Python file now tell Windows
   they handle scaling themselves, so the window is no longer blurry. The cube preview scales with it.
 - **System tray (Windows app):** closing the window hides it to the tray, and the cube and live
@@ -193,7 +217,7 @@ The version is shown in the desktop app's window title. Newest first.
   asking for them timed out. Added a live clock that the app draws itself. The stored faces and
   visualizers only play if the cube kept a copy.
 - "Official Presets" renamed **Look-alikes**, because they are not the originals.
-- Uploads default to the raw chunk format that worked on Ben's cube.
+- Uploads default to the raw chunk format that worked on the real cube.
 - App version in the title bar; **📋 Copy log** and **💾 Save log…** in 🔍 Debug.
 
 ## Earlier (r1 to r3)

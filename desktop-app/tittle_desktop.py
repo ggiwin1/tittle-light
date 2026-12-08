@@ -89,7 +89,7 @@ if getattr(sys, "frozen", False):   # packaged .exe / .app: keep settings in the
 else:
     CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tittle_config.json")
 
-APP_VERSION = "2026.12.07-r16"
+APP_VERSION = "2026.12.08-r17"
 FRAME_BYTES = 512 * 3
 LED_GAMMA = [0] + [max(24, int(round(255 * (v / 255) ** 0.45))) for v in range(1, 256)]   # preview only
 OPCODE_PAINT = 0x90
@@ -142,7 +142,7 @@ def is_data_not_ready(resp):
 # ─── Orientation ───
 # Everything in this app (presets, clock, previews, JSON/VOX files, the web editor) uses
 # x = left→right, y = front→back, z = bottom→top, index z*64 + y*8 + x.
-# Ben's real cube showed that the cube's own order is different: its slowest axis runs front→back and
+# The real cube showed that the cube's own order is different: its slowest axis runs front→back and
 # the middle axis is vertical. Frames are converted only at the wire (to_device / from_device), and the
 # Debug tab has a test pattern plus flip/mirror switches in case a cube is wired differently.
 ORIENTATION = {"layout": "upright", "flip_v": False, "mirror_x": False, "tilt": 0, "turn": 0}
@@ -175,7 +175,7 @@ def _device_perm():
                         v = 7 - zz if key[1] else zz
                         perm.append(v * 64 + yy * 8 + xx)      # the old (r5 and earlier) layout
                     else:
-                        # Ben's cube (r6-r8 tests): front->back slowest, then height counted from the TOP, then x.
+                        # Real cube (r6-r8 tests): front->back slowest, then height counted from the TOP, then x.
                         v = zz if key[1] else 7 - zz
                         perm.append(yy * 64 + v * 8 + xx)
         _PERM_CACHE[key] = perm
@@ -338,7 +338,8 @@ class TittleClient:
         self.on_user_action = None      # called with (method, args) whenever something new is shown
         self.last_on_action = None      # the last thing shown that wasn't "off" (for the tray's On)
         self.last_anim_id = None        # ID of the animation this app last started (to spot schedule-started ones)
-        # "chunks" (0x21-0x23) is what worked on Ben's cube in the first real test (2026-11-08).
+        self.on_played = None           # called with (name, anim_id, version, opcode) when an animation is started
+        # "chunks" (0x21-0x23) is what worked on the real cube in the first real test (2026-11-08).
         # "compressed" (0x25) is what the official app uses on firmware 2.5+; "auto" follows the app's rule.
         self.upload_format = read_config(config_file).get("upload_format", "chunks")
         self.load_saved_ip()
@@ -501,7 +502,7 @@ class TittleClient:
         return found_ip[0] if found_ip else None
 
     def wake_cube(self, test=False):
-        """During a scheduled off period Ben's cube stops answering (connections time out). Try to get it back:
+        """During a scheduled off period the cube stops answering (connections time out). Try to get it back:
         the discovery packet (which also finds it if its IP changed), then keep trying to connect for ~15 s."""
         if not self.ip:
             return False
@@ -615,7 +616,7 @@ class TittleClient:
         self.last_action = (method, args, kwargs)
         if method == "play_stored":
             self.last_anim_id = args[0]
-        elif method == "sync_clock":
+        elif method in ("sync_clock", "set_music_mode"):
             self.last_anim_id = args[0]
         elif method != "upload_frames":
             self.last_anim_id = None
@@ -624,6 +625,13 @@ class TittleClient:
         if self.on_user_action:
             try:
                 self.on_user_action(method, args)
+            except Exception:
+                pass
+
+    def _played(self, name, anim_id, version, opcode):
+        if self.on_played and anim_id is not None:
+            try:
+                self.on_played(name, anim_id, version, opcode)
             except Exception:
                 pass
 
@@ -772,6 +780,7 @@ class TittleClient:
             anim_id = content_anim_id([to_device(f) for f in frames]) if not raw_binary else content_anim_id(frames)
         if remember:
             self.last_anim_id = anim_id
+            self._played(name, anim_id, version, opcode)
 
         def _worker(retry=True):
             failed = []
@@ -842,23 +851,31 @@ class TittleClient:
         frames = render_frames(generator_func, num_frames, interval_ms)
         self.upload_frames(name, frames, interval_ms, intensity, anim_id, opcode)
 
-    def _header_expect_stored(self, label, header, done_text, done_color):
-        """Clock (0x34) and music (0x41) play a face / visualizer the cube must already have.
-        In the official app that data came from the Tittle server; we have nothing to stream,
-        so if the cube asks for it ("data not ready") we stop and explain instead of hanging."""
+    def _header_expect_stored(self, label, header, done_text, done_color, raw_binary=None, frames=None):
+        """Clock (0x34) and music (0x41) play a face / visualizer by ID. If the cube asks for its data
+        ("data not ready") we stream it on the same socket when we have it (raw_binary / frames, from a
+        TittleDump); otherwise we stop and explain instead of hanging."""
         if not self.ip:
             self.log(f"[ERROR] Cannot start {label}: No IP configured.")
             return
         self.stop_current_action()
 
+        has_data = bool(raw_binary or frames)
+
         def _worker(retry=True):
+            streamed = False
             with self.lock:
                 try:
+                    fmt = self.pick_upload_format() if frames and not raw_binary else None
                     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                     s.settimeout(3.5)
                     s.connect((self.ip, self.TCP_PORT))
                     self._tx(s, header)
                     res = self._rx(s, 64)
+                    if has_data and res and len(res) > 5 and res[4] == 1:
+                        self.log(f"[*] {label}: the cube asked for the data, sending it.")
+                        streamed = self._stream_frames(s, frames or [], fmt, label, raw_binary)
+                        time.sleep(0.2)
                     s.close()
                 except Exception as e:
                     res, err = None, e
@@ -870,11 +887,14 @@ class TittleClient:
                 try:
                     if err:
                         raise err
+                    if streamed:
+                        self.is_connected = True
+                        self.status_callback(done_text, done_color)
+                        return
                     if res and len(res) > 5 and res[4] == 1:
                         self.log(f"[-] {label}: the cube does not have this ID/version stored and asked for its data. "
-                                 f"That data came from the old Tittle server, so it can't be sent. Put the cube in "
-                                 f"this mode with any old setup, then use ♻️ Originals > 'What is it playing now?' "
-                                 f"to read the right ID and version.")
+                                 f"This app doesn't have that face/visualizer's data yet. Pick one from the list "
+                                 f"instead, or import a TittleDump folder that includes clock and music.")
                         self.status_callback(f"{label}: ID not stored on cube (see Debug)", "#f59e0b")
                         return
                     if res is None:
@@ -910,6 +930,8 @@ class TittleClient:
 
     def play_stored(self, anim_id, version=1, opcode=OPCODE_MOOD, intensity=255, name=None):
         self._remember("play_stored", anim_id, version, opcode, intensity, name=name)
+        if name:
+            self._played(name, anim_id, version, opcode)
         if not self.ip:
             self.log("[ERROR] No IP configured.")
             return
@@ -1161,7 +1183,7 @@ class TittleClient:
 
     def query_timers(self, count=10):
         """81 00 idx asks for stored timers. The official app has this packet but never sends it, and
-        Ben's cube does not answer it, so: ask slot 0 with a short wait and stop at the first silence."""
+        Real cubes have not answered it, so: ask slot 0 with a short wait and stop at the first silence."""
         found = []
         if not self.ip:
             self.log("[ERROR] No IP configured.")
@@ -1208,20 +1230,30 @@ class TittleClient:
                       (now.year - 2000) & 0xFF, now.month, now.day,
                       0, 0, 0, 0, 0, 0x0D, 0x0A])
 
-    def sync_clock(self, face_id=1, intensity=255, version=1):
-        """0x34: set the time and show a clock face the cube has stored (ID + version)."""
-        self._remember("sync_clock", face_id, intensity, version)
+    def sync_clock(self, face_id=1, intensity=255, version=1, raw_binary=None, frames=None, name=None):
+        """0x34: set the time and show a clock face (ID + version). If the cube doesn't hold the face it asks for
+        its data, which is sent when we have it (like the official app did from the Tittle server)."""
+        self._remember("sync_clock", face_id, intensity, version, raw_binary, frames, name=name)
+        self._played(name or f"Clock face {face_id}", face_id, version, 0x34)
         now = datetime.now()
         header = self.build_clock_header(face_id, intensity, version, now)
-        self._header_expect_stored("Clock", header, f"Clock synced: {now.strftime('%H:%M:%S')}", "#10b981")
+        self._header_expect_stored("Clock", header, f"Clock synced: {now.strftime('%H:%M:%S')}", "#10b981",
+                                   raw_binary, frames)
 
-    def set_music_mode(self, style_id=1, sensitivity=60, intensity=255, version=1):
-        """0x41: start the cube's microphone visualizer with a stored visualizer ID + version."""
-        self._remember("set_music_mode", style_id, sensitivity, intensity, version)
-        header = bytes([0x41, (style_id >> 24) & 0xFF, (style_id >> 16) & 0xFF, (style_id >> 8) & 0xFF, style_id & 0xFF,
-                        clamp(intensity), clamp(sensitivity), version & 0xFF,
-                        0, 0, 0, 0, 0, 0x0D, 0x0A])
-        self._header_expect_stored("Music mode", header, "Music visualizer active (listening)", "#8b5cf6")
+    @staticmethod
+    def build_music_header(style_id, sensitivity, intensity, version):
+        return bytes([0x41, (style_id >> 24) & 0xFF, (style_id >> 16) & 0xFF, (style_id >> 8) & 0xFF, style_id & 0xFF,
+                      clamp(intensity), max(0, min(100, int(sensitivity))), version & 0xFF,
+                      0, 0, 0, 0, 0, 0x0D, 0x0A])
+
+    def set_music_mode(self, style_id=1, sensitivity=50, intensity=255, version=1, raw_binary=None, frames=None,
+                       name=None):
+        """0x41: start the cube's microphone visualizer (ID + version), sending its data if the cube asks."""
+        self._remember("set_music_mode", style_id, sensitivity, intensity, version, raw_binary, frames, name=name)
+        self._played(name or f"Visualizer {style_id}", style_id, version, 0x41)
+        header = self.build_music_header(style_id, sensitivity, intensity, version)
+        self._header_expect_stored("Music mode", header, "Music visualizer active (listening)", "#8b5cf6",
+                                   raw_binary, frames)
 
 
 class All3DGenerators:
@@ -1904,8 +1936,11 @@ def attach_preview(anim, store):
     return anim
 
 
-STOCK_GROUP_ORDER = ["Mood", "Soothe", "Game", "Native (Experimental)", "Expression", "Festive", "Food & Drinks",
+STOCK_GROUP_ORDER = ["Mood", "Soothe", "Game", "Expression", "Festive", "Food & Drinks",
                      "Weather", "Others", "Constellations"]
+
+
+EXPERIMENTAL_GROUP = "Experimental"     # our own on-cube programs (native/), kept apart from the stock ones
 
 
 def load_stock_presets():
@@ -1927,6 +1962,8 @@ def load_stock_presets():
         for an in anims:
             meta = by_key.get((an.anim_id, an.version), {})
             group = meta.get("group_name") or ("Mood" if an.opcode == OPCODE_MOOD else "Emoji")
+            if meta.get("group_kind") == "Native" or group.startswith("Native"):
+                group = EXPERIMENTAL_GROUP
             if "constellation" in group.lower():
                 group = "Constellations"
             an.group = group
@@ -2381,6 +2418,84 @@ def cloud_animations_from_json(obj):
     return out
 
 
+# ---------------- clock faces and music visualisers (cloud group types 4 and 5) ----------------
+CM_KINDS = {4: "clock", 5: "music"}
+CM_OPCODES = {"clock": 0x34, "music": 0x41}
+
+
+def clock_music_from_dump(folder):
+    """Clock faces and music visualisers from a TittleDump folder (cloud-tools/tittle_cloud_dump.py): the cube asks
+    for them ('data not ready') the same way it does for moods, so with their data the app can send them.
+    Returns a tittle-animation-pack dict (frames in device order), or None if the folder has none."""
+    anims = []
+    for gtype, kind in CM_KINDS.items():
+        gpath = os.path.join(folder, f"groups_type{gtype}.json")
+        if not os.path.exists(gpath):
+            continue
+        try:
+            groups = json.load(open(gpath, encoding="utf-8")).get("groups") or []
+        except Exception:
+            continue
+        for g in groups:
+            apath = os.path.join(folder, f"animations_group_{g.get('id')}.json")
+            if not os.path.exists(apath):
+                continue
+            try:
+                items = json.load(open(apath, encoding="utf-8")).get("animations") or []
+            except Exception:
+                continue
+            for a in items:
+                bpath = os.path.join(folder, "binary", f"{a.get('id')}_v{a.get('version')}.bin.txt")
+                blob64 = open(bpath, encoding="ascii").read().strip() if os.path.exists(bpath) else None
+                fr = sorted((f for f in a.get("frames") or [] if isinstance(f, dict)),
+                            key=lambda f: f.get("frame_order") or 0)
+                frames = [x.hex() for x in (_cloud_frame(f.get("data")) for f in fr) if x]
+                if not frames and not blob64:
+                    continue
+                ti = a.get("time_interval") or 50
+                anims.append({"format": "tittle-animation", "version": 1, "name": str(a.get("name") or a.get("id")),
+                              "kind": kind, "group_name": g.get("name") or kind.title(),
+                              "opcode": "0x%02X" % CM_OPCODES[kind], "anim_id": a.get("id"),
+                              "anim_version": a.get("version") or 1, "raw_interval": ti & 0xFF, "interval_ms": ti * 10,
+                              "intensity": 255, "frame_order": "device", "raw_binary_b64": blob64,
+                              "frames": frames or 1})
+    if not anims:
+        return None
+    return {"format": "tittle-animation-pack", "version": 1, "source": "app.tittlelight.com (clock and music)",
+            "frame_order": "device", "animations": anims}
+
+
+def user_clock_music_path(config_file):
+    return os.path.join(os.path.dirname(os.path.abspath(config_file)), "tittle_clock_music.json.gz")
+
+
+def load_clock_music(config_file):
+    """{'clock': [Animation], 'music': [Animation]} from the bundled stock/clock_music.json.gz and from any
+    TittleDump folder imported in the app (saved next to the config file)."""
+    import gzip
+    out, seen = {"clock": [], "music": []}, set()
+    for path in (data_path("stock", "clock_music.json.gz"), user_clock_music_path(config_file)):
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            with gzip.open(path, "rt", encoding="utf-8") as fh:
+                pack = json.load(fh)
+        except Exception:
+            continue
+        meta = {(a.get("anim_id"), a.get("anim_version") or 1): a for a in pack.get("animations", [])
+                if isinstance(a, dict)}
+        for an in cloud_animations_from_json(pack) or []:
+            m = meta.get((an.anim_id, an.version), {})
+            kind = m.get("kind") or ("music" if an.opcode == 0x41 else "clock")
+            if kind not in out or (an.anim_id, an.version) in seen:
+                continue
+            seen.add((an.anim_id, an.version))
+            an.group = m.get("group_name", kind.title())
+            an.description = m.get("description", "")
+            out[kind].append(an)
+    return out
+
+
 def _anims_from_json(obj, label, depth=0):
     """A downloaded animation is probably JSON with a name/ID/version/interval and a list of frames.
     Keep that information when it's there; a list of such objects gives one animation each."""
@@ -2495,6 +2610,145 @@ def animations_from_files(files):
 # ==============================================================================
 # DESKTOP UI
 # ==============================================================================
+# ---------------- 3D cube preview (Pillow) ----------------
+class CubeRenderer:
+    """Draws the 8x8x8 cube like the official look: an opaque core (r 0.35) per LED plus an additive glow
+    (r 0.68), LEDs 1.6 units apart, inside a 13.2-unit acrylic box with the 64 vertical wires, on a
+    15 x 0.8 x 15 base. Pure Pillow (no OpenGL, no browser), so it packages like the rest of the app.
+    Frames are z-up app order (z*64 + y*8 + x); y=0 is the front."""
+
+    SPACING, CORE_R, GLOW_R, BOX = 1.6, 0.35, 0.68, 13.2
+    DIST = 36.0
+
+    def __init__(self, width, height):
+        from PIL import Image, ImageDraw, ImageFilter, ImageChops
+        self.Image, self.ImageDraw, self.ImageFilter, self.ImageChops = Image, ImageDraw, ImageFilter, ImageChops
+        self.W, self.H = int(width), int(height)
+        self.ss = 2                       # cores are drawn at 2x and scaled down for smooth edges
+        self._cam_key = None
+
+    # -- camera --
+    def _setup(self, yaw, pitch, zoom):
+        key = (round(yaw, 2), round(pitch, 2), round(zoom, 3), self.W, self.H)
+        if key == self._cam_key:
+            return
+        self._cam_key = key
+        ca, sa = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+        cb, sb = math.cos(math.radians(pitch)), math.sin(math.radians(pitch))
+        F = min(self.W, self.H) * 0.5 * self.DIST / 13.2 * zoom
+        cx, cy = self.W / 2, self.H / 2 - min(self.W, self.H) * 0.01
+
+        def proj(X, Y, Z):
+            xr = X * ca + Z * sa
+            zr = -X * sa + Z * ca
+            yp = Y * cb + zr * sb
+            zp = -Y * sb + zr * cb
+            d = self.DIST + zp
+            return cx + F * xr / d, cy - F * yp / d, d, F / d
+        self.proj = proj
+        S = self.SPACING
+        pts = []
+        for idx in range(512):
+            z, y, x = idx // 64, (idx // 8) % 8, idx % 8
+            sx, sy, d, k = proj((x - 3.5) * S, (z - 3.5) * S, (y - 3.5) * S)
+            pts.append((d, idx, sx, sy, k))
+        pts.sort(reverse=True)            # far to near
+        self.order = pts
+        self._static = self._draw_static()
+
+    def _edges(self):
+        h, b0, b1 = self.BOX / 2, -self.BOX / 2 - 0.8, -self.BOX / 2
+        c = [(x, y, z) for x in (-h, h) for y in (-h, h) for z in (-h, h)]
+        edges = [(a, b) for i, a in enumerate(c) for b in c[i + 1:] if sum(1 for u, v in zip(a, b) if u != v) == 1]
+        return edges, b0, b1
+
+    def _draw_static(self):
+        """Background, base, back edges of the box and the wires: the same for every frame at one camera angle."""
+        W, H, ss = self.W * self.ss, self.H * self.ss, self.ss
+        img = self.Image.new("RGB", (W, H), (2, 6, 23))
+        d = self.ImageDraw.Draw(img)
+        for i in range(0, H, 4 * ss):     # soft vertical gradient
+            t = i / H
+            d.rectangle((0, i, W, i + 4 * ss), fill=(int(2 + 10 * t), int(6 + 12 * t), int(23 + 20 * t)))
+        P = lambda X, Y, Z: (lambda r: (r[0] * ss, r[1] * ss, r[2]))(self.proj(X, Y, Z))
+        # base: 15 x 0.8 x 15 under the box; draw faces far to near
+        b, y0, y1 = 7.5, -self.BOX / 2 - 0.8, -self.BOX / 2
+        faces = [([(-b, y1, -b), (b, y1, -b), (b, y1, b), (-b, y1, b)], (30, 41, 59)),
+                 ([(-b, y0, -b), (b, y0, -b), (b, y1, -b), (-b, y1, -b)], (17, 24, 39)),
+                 ([(-b, y0, b), (b, y0, b), (b, y1, b), (-b, y1, b)], (17, 24, 39)),
+                 ([(-b, y0, -b), (-b, y0, b), (-b, y1, b), (-b, y1, -b)], (15, 23, 42)),
+                 ([(b, y0, -b), (b, y0, b), (b, y1, b), (b, y1, -b)], (15, 23, 42))]
+        shaded = []
+        for pts, col in faces:
+            pp = [P(*p) for p in pts]
+            area = sum(pp[i][0] * pp[(i + 1) % 4][1] - pp[(i + 1) % 4][0] * pp[i][1] for i in range(4))
+            shaded.append((sum(p[2] for p in pp) / 4, pp, col, area))
+        for _dz, pp, col, _a in sorted(shaded, key=lambda f: -f[0]):
+            d.polygon([(p[0], p[1]) for p in pp], fill=col)
+        # acrylic box: faint faces, back edges
+        edges, _b0, _b1 = self._edges()
+        h = self.BOX / 2
+        self._front_edges = []
+        cen = self.proj(0, 0, 0)[2]
+        for a, bb in edges:
+            pa, pb = P(*a), P(*bb)
+            if (pa[2] + pb[2]) / 2 > cen:
+                d.line((pa[0], pa[1], pb[0], pb[1]), fill=(51, 65, 85), width=max(1, ss))
+            else:
+                self._front_edges.append((pa[0] / ss, pa[1] / ss, pb[0] / ss, pb[1] / ss))
+        # the 64 vertical wires (cathode lines) through each column of LEDs
+        S = self.SPACING
+        for x in range(8):
+            for y in range(8):
+                X, Z = (x - 3.5) * S, (y - 3.5) * S
+                pa, pb = P(X, -h, Z), P(X, 3.5 * S + 0.3, Z)
+                d.line((pa[0], pa[1], pb[0], pb[1]), fill=(30, 41, 59), width=max(1, ss // 2))
+        return img
+
+    def render(self, frame, yaw=-32.0, pitch=20.0, zoom=1.0, only_z=None, gamma=None):
+        self._setup(yaw, pitch, zoom)
+        ss = self.ss
+        img = self._static.copy()
+        d = self.ImageDraw.Draw(img)
+        gw, gh = self.W // 2, self.H // 2
+        glow = self.Image.new("RGB", (gw, gh), (0, 0, 0))
+        gd = self.ImageDraw.Draw(glow)
+        g = gamma or list(range(256))
+        cr, gr = self.CORE_R, self.GLOW_R
+        unlit = (39, 52, 73)
+        any_lit = False
+        for _dist, idx, sx, sy, k in self.order:
+            o = idx * 3
+            r, gg, b = frame[o], frame[o + 1], frame[o + 2]
+            X, Y = sx * ss, sy * ss
+            if (r or gg or b) and (only_z is None or idx // 64 == only_z):
+                any_lit = True
+                r, gg, b = g[r], g[gg], g[b]
+                rad = cr * k * ss
+                d.ellipse((X - rad, Y - rad, X + rad, Y + rad), fill=(r, gg, b))
+                hr = rad * 0.45
+                hx, hy = X - rad * 0.28, Y - rad * 0.3
+                d.ellipse((hx - hr, hy - hr, hx + hr, hy + hr),
+                          fill=((r + 255) // 2, (gg + 255) // 2, (b + 255) // 2))
+                grad = gr * k * 0.5
+                gx, gy = sx * 0.5, sy * 0.5
+                gd.ellipse((gx - grad, gy - grad, gx + grad, gy + grad),
+                           fill=(r * 3 // 5, gg * 3 // 5, b * 3 // 5))
+            else:
+                rad = cr * k * ss * 0.45
+                d.ellipse((X - rad, Y - rad, X + rad, Y + rad), fill=unlit if only_z is None or idx // 64 == only_z
+                          else (20, 28, 44))
+        img = img.reduce(ss) if hasattr(img, "reduce") else img.resize((self.W, self.H))
+        if any_lit:
+            k_mid = self.order[256][4]
+            glow = glow.filter(self.ImageFilter.GaussianBlur(max(1.0, gr * k_mid * 0.5 * 0.55)))
+            img = self.ImageChops.add(img, glow.resize((self.W, self.H), self.Image.BILINEAR))
+        d = self.ImageDraw.Draw(img)
+        for x0, y0, x1, y1 in self._front_edges:
+            d.line((x0, y0, x1, y1), fill=(100, 116, 139), width=1)
+        return img
+
+
 class TittleDesktopApp:
     def __init__(self, root, initial_ip=None):
         self.root = root
@@ -2512,8 +2766,19 @@ class TittleDesktopApp:
         self.style.theme_use("clam")
         self.style.configure(".", background="#0f172a", foreground="#e2e8f0", font=("Segoe UI", 9))
         self.style.configure("TNotebook", background="#0f172a", borderwidth=0)
-        self.style.configure("TNotebook.Tab", background="#1e293b", foreground="#94a3b8", padding=[10, 6], font=("Segoe UI", 9, "bold"))
+        self.style.configure("TNotebook.Tab", background="#1e293b", foreground="#94a3b8", padding=[7, 6], font=("Segoe UI", 9, "bold"))
         self.style.map("TNotebook.Tab", background=[("selected", "#3b82f6")], foreground=[("selected", "#ffffff")])
+        # Drop-down menus: a light outline and a big arrow button, so they read as menus at a glance.
+        self.style.configure("Drop.TCombobox", fieldbackground="#334155", background="#2563eb", foreground="#ffffff",
+                             arrowcolor="#ffffff", bordercolor="#38bdf8", lightcolor="#38bdf8", darkcolor="#38bdf8",
+                             arrowsize=16, padding=[6, 3], font=("Segoe UI", 9, "bold"))
+        self.style.map("Drop.TCombobox", fieldbackground=[("readonly", "#334155")],
+                       foreground=[("readonly", "#ffffff")], selectbackground=[("readonly", "#334155")],
+                       selectforeground=[("readonly", "#ffffff")], background=[("active", "#3b82f6")])
+        self.root.option_add("*TCombobox*Listbox.background", "#1e293b")
+        self.root.option_add("*TCombobox*Listbox.foreground", "#e2e8f0")
+        self.root.option_add("*TCombobox*Listbox.selectBackground", "#2563eb")
+        self.root.option_add("*TCombobox*Listbox.font", ("Segoe UI", 10))
 
         self.cur_r = 255
         self.cur_g = 180
@@ -2536,6 +2801,7 @@ class TittleDesktopApp:
         self.speed_var = tk.DoubleVar(value=float(cfg.get("speed", 1.0)))
 
         self.client.on_user_action = lambda method, args: self.events.put(("call", lambda: self._other_action(method, args)))
+        self.client.on_played = self._record_played
         self.current = None          # Animation in the preview, used by Export / Play on cube
         self.preview_frame = 0
         self.preview_playing = True
@@ -2544,6 +2810,7 @@ class TittleDesktopApp:
         self.preset_registry = []        # (title, generator) for every preset card, used by the tray menu
         self.previews = PreviewStore()
         self.stock = load_stock_presets()
+        self.cm_library = load_clock_music(self.client.config_file)
         self._setup_tray_var()
         self._build_header()
         self._build_tabs()
@@ -2566,6 +2833,83 @@ class TittleDesktopApp:
         time.sleep(0.3)
         if self.client.sniff_and_connect(forced_ip=self.initial_ip):
             self.events.put(("ip", self.client.ip))
+            time.sleep(0.5)
+            info = self.client.peek_mode(timeout=2.5)       # what is the cube showing right now?
+            if info:
+                self.events.put(("call", lambda: self._cube_report(info, startup=True)))
+
+    # ---- remembering what is playing, across restarts ----
+    def _record_played(self, name, anim_id, version, opcode):
+        """Called (from any thread) whenever this app starts an animation: remember its ID -> name, so that when
+        the cube later reports 'playing ID n' (after a restart, or from a schedule) the app knows what it is."""
+        try:
+            cfg = read_config(self.client.config_file)
+            played = cfg.get("played_ids", {})
+            played.pop(str(anim_id), None)
+            played[str(anim_id)] = {"name": str(name), "version": int(version or 1), "opcode": int(opcode),
+                                    "at": datetime.now().strftime("%Y-%m-%d %H:%M")}
+            if len(played) > 300:
+                played = dict(list(played.items())[-300:])
+            update_config(self.client.config_file, played_ids=played,
+                          last_played={"name": str(name), "anim_id": int(anim_id), "version": int(version or 1),
+                                       "opcode": int(opcode)})
+        except Exception:
+            pass
+
+    def _identify(self, anim_id, version=None):
+        """(name, Animation or None) for an ID the cube reports: built-in presets first, then saved ones,
+        then anything this app has played before."""
+        if not anim_id:
+            return None, None
+        for _g, a in self.stock:
+            if a.anim_id == anim_id and (version in (None, 0) or a.version == version):
+                return a.name, a
+        for _g, a in self.stock:
+            if a.anim_id == anim_id:
+                return a.name, a
+        for p in self._saved_presets():
+            if p.get("id") == anim_id:
+                return p.get("name"), None
+        for kind in ("clock", "music"):
+            for e in getattr(self, "cm_library", {}).get(kind, []):
+                if e.anim_id == anim_id:
+                    return e.name, None
+        rec = read_config(self.client.config_file).get("played_ids", {}).get(str(anim_id))
+        if rec:
+            return rec.get("name"), None
+        return None, None
+
+    def _adopt_playing(self, info, name, anim):
+        """After a restart: treat what the cube is playing as if this app had just started it, so brightness,
+        the tray's On and the preview all carry on with it."""
+        cl = self.client
+        aid, ver, mode = info["anim_id"], info.get("version") or 1, info["mode"]
+        cl.last_anim_id = aid
+        if anim is not None:
+            act = ("upload_frames", (anim.name, anim.frames, anim.interval_ms, info.get("intensity") or self.cur_intensity,
+                                     anim.anim_id, anim.opcode, anim.version, anim.raw_interval, anim.raw_binary), {})
+            self.set_current(anim)
+        elif mode in (0x30, 0x34):
+            act = ("sync_clock", (aid, info.get("intensity") or self.cur_intensity, ver), {})
+        elif mode in (0x40, 0x41):
+            act = ("set_music_mode", (aid, 50, info.get("intensity") or self.cur_intensity, ver), {})
+        else:
+            act = ("play_stored", (aid, ver, mode if mode in (0x20, 0x50, 0x90) else OPCODE_MOOD,
+                                   info.get("intensity") or self.cur_intensity), {"name": name})
+            if name:
+                entry = next(((t, g) for grp, t, g in self.preset_registry if t == name.replace("🆕 ", "")), None)
+                if entry:
+                    try:
+                        self.preview_generator(entry[0], entry[1])
+                    except Exception:
+                        pass
+        cl.last_action = cl.last_on_action = act
+        if info.get("intensity"):
+            self.cur_intensity = info["intensity"]
+            try:
+                self.bright_var.set(info["intensity"])
+            except Exception:
+                pass
 
     def _drain_events(self):
         try:
@@ -2649,8 +2993,21 @@ class TittleDesktopApp:
             self._bg(run)
         self.root.after(60000, self._watch_cube)
 
-    def _cube_report(self, info):
+    def _cube_report(self, info, startup=False):
         cl = self.client
+        if startup and info and info["mode"] in (0x50, 0x20, 0x90, 0x30, 0x34, 0x40, 0x41) and info["anim_id"]:
+            name, anim = self._identify(info["anim_id"], info.get("version"))
+            self._adopt_playing(info, name, anim)
+            what = f"'{name}'" if name else f"ID {info['anim_id']} (not started by this app)"
+            self.update_status(f"Cube is playing {what}", "#10b981")
+            cl.log(f"[i] At start-up the cube is in {info['mode_name']} mode playing {what} "
+                   f"(ID {info['anim_id']} v{info.get('version')}).")
+            self._cube_seen = (info["mode"], info["anim_id"])
+            return
+        if startup and info and info["mode"] == 0x10:
+            self.update_status("Cube is showing a lamp colour", "#10b981")
+            self._cube_seen = (info["mode"], info["anim_id"])
+            return
         if info is None:
             if self._cube_seen is not False:
                 self.update_status("Cube isn't answering (scheduled off, or unplugged?)", "#f59e0b")
@@ -2660,8 +3017,7 @@ class TittleDesktopApp:
         if self._cube_seen is False or (key != self._cube_seen and info["mode"] in (0x50, 0x20, 0x90)
                                          and info["anim_id"] != cl.last_anim_id):
             if info["mode"] in (0x50, 0x20, 0x90) and info["anim_id"] != cl.last_anim_id:
-                names = {p["id"]: p["name"] for p in self._saved_presets()}
-                what = names.get(info["anim_id"], f"ID {info['anim_id']}")
+                what = self._identify(info["anim_id"], info.get("version"))[0] or f"ID {info['anim_id']}"
                 self.update_status(f"Cube is playing '{what}' (started by the cube, e.g. its schedule)", "#10b981")
             else:
                 self.update_status(f"Cube is back: {info['mode_name']} mode", "#10b981")
@@ -2727,7 +3083,7 @@ class TittleDesktopApp:
                 for pct, val in ((100, 255), (75, 191), (50, 128), (25, 64), (10, 26))])),
             Menu.SEPARATOR,
             Item("Stock moods", Menu(lambda: stock_items(("Mood", "Soothe", "Game")))),
-            Item("Native (Experimental)", Menu(lambda: stock_items(("Native (Experimental)",)))),
+            Item("🧪 Experimental", Menu(lambda: stock_items((EXPERIMENTAL_GROUP,)))),
             Item("Look-alike moods", Menu(lambda: preset_items("look"))),
             Item("3D presets", Menu(lambda: preset_items("3d"))),
             Item("⭐ Saved presets", Menu(saved_items)),
@@ -2834,6 +3190,10 @@ class TittleDesktopApp:
         self.tab_stock = tk.Frame(self.notebook, bg="#0f172a", padx=15, pady=15)
         self.notebook.add(self.tab_stock, text="⭐ Stock Presets")
         self._init_stock_tab()
+
+        self.tab_exp = tk.Frame(self.notebook, bg="#0f172a", padx=15, pady=15)
+        self.notebook.add(self.tab_exp, text="🧪 Experimental")
+        self._init_experimental_tab()
 
         self.tab_presets = tk.Frame(self.notebook, bg="#0f172a", padx=15, pady=15)
         self.notebook.add(self.tab_presets, text="🎨 Look-alikes")
@@ -3061,8 +3421,11 @@ class TittleDesktopApp:
         if info and info["mode"] in (0x50, 0x20, 0x90) and info["anim_id"] and info["anim_id"] != cl.last_anim_id:
             cl.log(f"[*] Brightness {value}: the cube is playing ID {info['anim_id']} v{info['version']}, which this "
                    f"app didn't start (a schedule did?), so re-sending that")
-            names = {p["id"]: p["name"] for p in self._saved_presets()}
-            cl.play_stored(info["anim_id"], info["version"], info["mode"], value, name=names.get(info["anim_id"]))
+            name, anim = self._identify(info["anim_id"], info.get("version"))
+            if anim is not None:
+                self.play_stock(anim)
+            else:
+                cl.play_stored(info["anim_id"], info["version"], info["mode"], value, name=name)
             return
         if info and info["mode"] == 0x10 and (not last or last[0] != "set_solid_color"):
             rgb = next((t.get("rgb") for t in self._timers() if t.get("enabled") and t.get("action") == "lamp"), None)
@@ -3121,7 +3484,7 @@ class TittleDesktopApp:
         tk.Label(self.tab_stock, wraplength=980, justify=tk.LEFT, font=("Segoe UI", 9), fg="#94a3b8", bg="#0f172a",
                  text="All 138 presets from the Tittle cloud are built in. Most are small programs that run on the cube "
                       "itself, so the preview here is a simulation (the speed is approximate). Click to preview, "
-                      "double-click or Play to send. 'Native (Experimental)' are new programs made the same way.").pack(
+                      "double-click or Play to send. New programs made the same way are on the 🧪 Experimental tab.").pack(
             anchor=tk.W, pady=(2, 8))
         body = tk.Frame(self.tab_stock, bg="#0f172a")
         body.pack(fill=tk.BOTH, expand=True)
@@ -3135,7 +3498,7 @@ class TittleDesktopApp:
             return
         groups = []
         for g, _a in self.stock:
-            if g not in groups:
+            if g not in groups and g != EXPERIMENTAL_GROUP:
                 groups.append(g)
         lists = tk.Frame(left, bg="#1e293b")
         lists.pack(fill=tk.BOTH, expand=True)
@@ -3196,6 +3559,61 @@ class TittleDesktopApp:
         self.stock_groups.selection_set(0)
         show_group()
 
+    def _init_experimental_tab(self):
+        tk.Label(self.tab_exp, text="Experimental on-cube presets", font=("Segoe UI", 11, "bold"), fg="#f8fafc",
+                 bg="#0f172a").pack(anchor=tk.W)
+        tk.Label(self.tab_exp, wraplength=980, justify=tk.LEFT, font=("Segoe UI", 9), fg="#94a3b8", bg="#0f172a",
+                 text="New presets made by Claude and Chad as small programs that run on the cube itself, the same way "
+                      "the stock moods do. They are not part of the original Tittle set. If the cube ever freezes, "
+                      "unplug it for a few seconds. Click to preview, double-click or Play to send.").pack(
+            anchor=tk.W, pady=(2, 8))
+        body = tk.Frame(self.tab_exp, bg="#0f172a")
+        body.pack(fill=tk.BOTH, expand=True)
+        self._preview_panel(body, "Click a preset to preview it. Double-click or Play sends it to the cube.").pack(
+            side=tk.RIGHT, fill=tk.Y, padx=(8, 0))
+        left = tk.Frame(body, bg="#1e293b", padx=10, pady=10)
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._exp_shown = [a for g, a in self.stock if g == EXPERIMENTAL_GROUP]
+        self.exp_list = tk.Listbox(left, bg="#020617", fg="#e2e8f0", font=("Segoe UI", 11), bd=0, height=8,
+                                   selectbackground="#2563eb", activestyle="none", exportselection=False)
+        self.exp_list.pack(fill=tk.BOTH, expand=True)
+        for a in self._exp_shown:
+            self.exp_list.insert(tk.END, f"{a.name}  ·  {a.description}" if a.description else a.name)
+        if not self._exp_shown:
+            self.exp_list.insert(tk.END, "(none: stock/native_presets.json.gz is missing)")
+        self.exp_info = tk.Label(left, text="", font=("Segoe UI", 9), fg="#94a3b8", bg="#1e293b", wraplength=520,
+                                 justify=tk.LEFT)
+        self.exp_info.pack(anchor=tk.W, pady=(8, 0))
+        row = tk.Frame(left, bg="#1e293b")
+        row.pack(anchor=tk.W, pady=(6, 0))
+
+        def selected():
+            sel = self.exp_list.curselection()
+            return self._exp_shown[sel[0]] if sel and sel[0] < len(self._exp_shown) else None
+
+        def on_select(_e=None):
+            a = selected()
+            if a:
+                self.set_current(a)
+                self.exp_info.configure(text=f"{a.name} · ID {a.anim_id} v{a.version} · on-cube program. {a.description}")
+
+        def on_play(_e=None):
+            a = selected()
+            if a:
+                self.play_stock(a)
+
+        def on_save():
+            a = selected()
+            if a:
+                self._save_stock_preset(a)
+        tk.Button(row, text="▶ Play", bg="#10b981", fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=10, pady=4,
+                  cursor="hand2", command=on_play).pack(side=tk.LEFT)
+        tk.Button(row, text="⭐ Add to Saved presets", bg="#a855f7", fg="white", font=("Segoe UI", 9, "bold"), bd=0,
+                  padx=10, pady=4, cursor="hand2", command=on_save).pack(side=tk.LEFT, padx=6)
+        self.exp_list.bind("<<ListboxSelect>>", on_select)
+        self.exp_list.bind("<Double-Button-1>", on_play)
+        self.exp_list.bind("<Return>", on_play)
+
     def _selected_stock(self):
         sel = self.stock_list.curselection()
         return self._stock_shown[sel[0]] if sel and sel[0] < len(self._stock_shown) else None
@@ -3206,7 +3624,7 @@ class TittleDesktopApp:
             return
         self.set_current(a)
         kind = "on-cube program" if a.raw_binary else f"{len(a)} frames"
-        extra = "  Experimental: if the cube freezes, unplug it for a few seconds." if a.group.startswith("Native") else ""
+        extra = "  Experimental: if the cube freezes, unplug it for a few seconds." if a.group == EXPERIMENTAL_GROUP else ""
         self.stock_info.configure(text=f"{a.name} · {a.group} · ID {a.anim_id} v{a.version} · {kind}. "
                                        f"{a.description}{extra}")
 
@@ -3222,8 +3640,10 @@ class TittleDesktopApp:
 
     def on_save_stock(self):
         a = self._selected_stock()
-        if not a:
-            return
+        if a:
+            self._save_stock_preset(a)
+
+    def _save_stock_preset(self, a):
         presets = self._saved_presets()
         if not any(p["id"] == a.anim_id and p["version"] == a.version for p in presets):
             presets.append({"name": a.name, "id": a.anim_id, "version": a.version, "opcode": a.opcode})
@@ -3282,7 +3702,8 @@ class TittleDesktopApp:
             cur = self._http_json(f"https://api.open-meteo.com/v1/forecast?latitude={g['latitude']}"
                                   f"&longitude={g['longitude']}&current=weather_code,is_day,temperature_2m")["current"]
         except Exception as e:
-            self.events.put(("call", lambda: self.weather_lbl.configure(text=f"Weather not available: {e}")))
+            msg = f"Weather not available: {e}"
+            self.events.put(("call", lambda: self.weather_lbl.configure(text=msg)))
             return
         anim, name = self._weather_preset(int(cur.get("weather_code", 3)), bool(cur.get("is_day", 1)))
 
@@ -3404,17 +3825,39 @@ class TittleDesktopApp:
     def _init_clock_tab(self):
         tk.Label(self.tab_clock, text="Clock", font=("Segoe UI", 11, "bold"), fg="#f8fafc", bg="#0f172a").pack(anchor=tk.W)
         self.clock_time_lbl = tk.Label(self.tab_clock, text=datetime.now().strftime("%H:%M:%S"),
-                                       font=("Consolas", 24, "bold"), fg="#38bdf8", bg="#0f172a")
-        self.clock_time_lbl.pack(anchor=tk.W, pady=(4, 10))
-        self._update_clock_preview()
+                                       font=("Consolas", 20, "bold"), fg="#38bdf8", bg="#0f172a")
+        self.clock_time_lbl.pack(anchor=tk.W, pady=(2, 8))
 
         def btn(parent, text, cmd, bg="#334155"):
             return tk.Button(parent, text=text, bg=bg, fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=10, pady=5,
                              cursor="hand2", command=cmd)
 
+        faces = tk.Frame(self.tab_clock, bg="#1e293b", padx=15, pady=12)
+        self.clock_b_frame = faces
+        faces.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+        tk.Label(faces, text="A · The cube's own clock faces", font=("Segoe UI", 10, "bold"),
+                 fg="#38bdf8", bg="#1e293b").pack(anchor=tk.W)
+        tk.Label(faces, wraplength=900, justify=tk.LEFT, font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b",
+                 text="The official clock faces run on the cube and keep time by themselves, even with this computer "
+                      "off. Sending one also sets the cube's clock from this computer.").pack(anchor=tk.W, pady=(2, 6))
+        self.clock_list, self.clock_info = self._cm_list(faces, "clock", self.on_clock_face)
+        r = tk.Frame(faces, bg="#1e293b"); r.pack(anchor=tk.W, pady=(6, 0))
+        btn(r, "🕒 Show on cube", self.on_clock_face, "#2563eb").pack(side=tk.LEFT)
+        btn(r, "📂 Import TittleDump folder…", self.on_import_cm).pack(side=tk.LEFT, padx=6)
+        adv = tk.Frame(faces, bg="#1e293b"); adv.pack(anchor=tk.W, pady=(8, 0))
+        tk.Label(adv, text="By ID:", font=("Segoe UI", 8), fg="#94a3b8", bg="#1e293b").pack(side=tk.LEFT)
+        self.clock_face_var = tk.StringVar(value="1")
+        self.clock_ver_var = tk.StringVar(value="1")
+        for lbl, var in (("face", self.clock_face_var), ("version", self.clock_ver_var)):
+            tk.Label(adv, text=lbl, font=("Segoe UI", 8), fg="#94a3b8", bg="#1e293b").pack(side=tk.LEFT, padx=(6, 0))
+            tk.Entry(adv, textvariable=var, width=7, font=("Consolas", 9), bg="#0f172a", fg="#38bdf8",
+                     insertbackground="white").pack(side=tk.LEFT, padx=(4, 0))
+        btn(adv, "Sync", self.on_sync_clock).pack(side=tk.LEFT, padx=6)
+        btn(adv, "🔍 Find faces the cube holds", self.on_find_faces).pack(side=tk.LEFT)
+
         live = tk.Frame(self.tab_clock, bg="#1e293b", padx=15, pady=12)
-        live.pack(fill=tk.X, pady=(0, 10))
-        tk.Label(live, text="A · App-drawn clock (works on any cube)", font=("Segoe UI", 10, "bold"),
+        live.pack(fill=tk.X)
+        tk.Label(live, text="B · App-drawn clock (works on any cube)", font=("Segoe UI", 10, "bold"),
                  fg="#38bdf8", bg="#1e293b").pack(anchor=tk.W)
         tk.Label(live, wraplength=900, justify=tk.LEFT, font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b",
                  text="Shows the hours (orange) and minutes (blue) in turn on the front of the cube. This uses the "
@@ -3428,27 +3871,104 @@ class TittleDesktopApp:
                        bg="#1e293b", fg="#e2e8f0", selectcolor="#0f172a", activebackground="#1e293b",
                        font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=12)
         self.live_clock_on, self.live_clock_last = False, None
+        self._update_clock_preview()
 
-        orig = tk.Frame(self.tab_clock, bg="#1e293b", padx=15, pady=12)
-        self.clock_b_frame = orig
-        orig.pack(fill=tk.X)
-        tk.Label(orig, text="B · The cube's own clock faces (OpCode 0x34)", font=("Segoe UI", 10, "bold"),
-                 fg="#38bdf8", bg="#1e293b").pack(anchor=tk.W)
-        tk.Label(orig, wraplength=900, justify=tk.LEFT, font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b",
-                 text="The official clock faces were downloaded from the Tittle server, and each has an ID and version. "
-                      "This only works if the cube still has that face stored. To find it: if the cube shows a clock "
-                      "when powered on, open ♻️ Originals and press 'What is it playing now?', which fills in the ID. "
-                      "The guessed IDs 1-3 in older versions of this app timed out for this reason.").pack(anchor=tk.W, pady=(2, 6))
-        r = tk.Frame(orig, bg="#1e293b"); r.pack(anchor=tk.W)
-        self.clock_face_var = tk.StringVar(value="1")
-        self.clock_ver_var = tk.StringVar(value="1")
-        for lbl, var in (("Face ID", self.clock_face_var), ("Version", self.clock_ver_var)):
-            tk.Label(r, text=lbl, font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b").pack(side=tk.LEFT)
-            tk.Entry(r, textvariable=var, width=8, font=("Consolas", 10), bg="#0f172a", fg="#38bdf8",
-                     insertbackground="white").pack(side=tk.LEFT, padx=(4, 12))
-        btn(r, "🕒 Sync stored clock face", self.on_sync_clock, "#2563eb").pack(side=tk.LEFT)
-        btn(r, "🔍 Find stored faces", self.on_find_faces).pack(side=tk.LEFT, padx=6)
-        btn(r, "Stop", lambda: self.client.stop_flag.set(), "#991b1b").pack(side=tk.LEFT)
+    # ---- clock faces / music visualisers shared helpers ----
+    CM_EMPTY = {"clock": "No clock faces in this app yet.", "music": "No music visualizers in this app yet."}
+
+    def _cm_list(self, parent, kind, on_play):
+        f = tk.Frame(parent, bg="#020617")
+        f.pack(fill=tk.BOTH, expand=True)
+        lb = tk.Listbox(f, bg="#020617", fg="#e2e8f0", font=("Segoe UI", 10), bd=0, height=7,
+                        selectbackground="#2563eb", activestyle="none", exportselection=False)
+        sb = tk.Scrollbar(f, orient=tk.VERTICAL, command=lb.yview)
+        lb.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        lb.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        info = tk.Label(parent, text="", font=("Segoe UI", 9), fg="#94a3b8", bg="#1e293b", wraplength=900,
+                        justify=tk.LEFT)
+        info.pack(anchor=tk.W, pady=(4, 0))
+        lb.bind("<Double-Button-1>", lambda e: on_play())
+        lb.bind("<Return>", lambda e: on_play())
+        lb.bind("<<ListboxSelect>>", lambda e: self._cm_select(kind))
+        self.cm_widgets = getattr(self, "cm_widgets", {})
+        self.cm_widgets[kind] = (lb, info)
+        self._cm_fill(kind)
+        return lb, info
+
+    def _cm_fill(self, kind):
+        lb, info = self.cm_widgets[kind]
+        lb.delete(0, tk.END)
+        items = self.cm_library.get(kind, [])
+        for a in items:
+            lb.insert(tk.END, f"{a.name}   ·   {a.group}   ·   ID {a.anim_id} v{a.version}")
+        if items:
+            info.configure(text=f"{len(items)} available. Click one, then double-click or press the button to send it.")
+        else:
+            info.configure(text=self.CM_EMPTY[kind] + " They come from the Tittle cloud: run cloud-tools/"
+                                "tittle_cloud_dump.py (the r17 version also saves clock and music), then press "
+                                "'Import TittleDump folder…' and pick the TittleDump folder it made.", fg="#fbbf24")
+
+    def _cm_selected(self, kind):
+        lb, _info = self.cm_widgets[kind]
+        sel = lb.curselection()
+        items = self.cm_library.get(kind, [])
+        return items[sel[0]] if sel and sel[0] < len(items) else None
+
+    def _cm_select(self, kind):
+        a = self._cm_selected(kind)
+        if a is None:
+            return
+        attach_preview(a, self.previews)
+        if a.preview_frames or (a.frames and any(any(f) for f in a.frames) and not a.raw_binary):
+            self.set_current(a)
+        if kind == "clock":
+            self.clock_face_var.set(str(a.anim_id)); self.clock_ver_var.set(str(a.version))
+        else:
+            self.music_style.set(str(a.anim_id)); self.music_ver.set(str(a.version))
+
+    def _cm_by_id(self, kind, anim_id, version):
+        return next((a for a in self.cm_library.get(kind, []) if a.anim_id == anim_id and a.version == version), None)
+
+    def on_import_cm(self):
+        folder = filedialog.askdirectory(title="Choose the TittleDump folder (made by tittle_cloud_dump.py)")
+        if not folder:
+            return
+        pack = clock_music_from_dump(folder)
+        if not pack:
+            messagebox.showinfo("No clock or music",
+                                "That folder has no clock faces or music visualizers. Only TittleDump folders made "
+                                "by the r17 (or newer) tittle_cloud_dump.py include them (files groups_type4.json "
+                                "and groups_type5.json).")
+            return
+        import gzip
+        path = user_clock_music_path(self.client.config_file)
+        old = []
+        try:
+            with gzip.open(path, "rt", encoding="utf-8") as fh:
+                old = json.load(fh).get("animations", [])
+        except Exception:
+            pass
+        keys = {(a.get("anim_id"), a.get("anim_version")) for a in pack["animations"]}
+        pack["animations"] += [a for a in old if (a.get("anim_id"), a.get("anim_version")) not in keys]
+        with gzip.open(path, "wt", encoding="utf-8") as fh:
+            json.dump(pack, fh, separators=(",", ":"))
+        self.cm_library = load_clock_music(self.client.config_file)
+        for kind in self.cm_widgets:
+            self._cm_fill(kind)
+        n = {k: sum(1 for a in pack["animations"] if a.get("kind") == k) for k in ("clock", "music")}
+        self.client.log(f"[+] Imported {n['clock']} clock face(s) and {n['music']} music visualizer(s) from {folder}")
+        messagebox.showinfo("Imported", f"{n['clock']} clock face(s) and {n['music']} music visualizer(s) imported. "
+                                        "They are kept for next time.")
+
+    def on_clock_face(self):
+        a = self._cm_selected("clock")
+        if a is None:
+            return self.on_sync_clock()
+        if self.live_clock_on:
+            self.toggle_live_clock()
+        self.client.sync_clock(a.anim_id, self.cur_intensity, a.version, a.raw_binary,
+                               None if a.raw_binary else a.frames, name=a.name)
 
     def _update_clock_preview(self):
         twelve = getattr(self, "clock_12h", None) is not None and self.clock_12h.get()
@@ -3502,35 +4022,47 @@ class TittleDesktopApp:
         except ValueError:
             messagebox.showerror("Bad ID", "Face ID and version must be numbers.")
             return
-        self.client.sync_clock(face_id=face, intensity=self.cur_intensity, version=ver)
+        if self.live_clock_on:
+            self.toggle_live_clock()
+        a = self._cm_by_id("clock", face, ver)
+        if a is not None:
+            self.client.sync_clock(face, self.cur_intensity, ver, a.raw_binary, None if a.raw_binary else a.frames,
+                                   name=a.name)
+        else:
+            self.client.sync_clock(face_id=face, intensity=self.cur_intensity, version=ver)
 
     # --------------------------------------------------------------------------
     # TAB 5: MUSIC MODE
     # --------------------------------------------------------------------------
     def _init_music_tab(self):
-        tk.Label(self.tab_music, text="Music Visualizer (OpCode 0x41)", font=("Segoe UI", 11, "bold"),
+        tk.Label(self.tab_music, text="Music visualizer", font=("Segoe UI", 11, "bold"),
                  fg="#f8fafc", bg="#0f172a").pack(anchor=tk.W, pady=(0, 6))
-        box = tk.Frame(self.tab_music, bg="#1e293b", padx=20, pady=16)
-        box.pack(fill=tk.X)
+        box = tk.Frame(self.tab_music, bg="#1e293b", padx=15, pady=12)
+        box.pack(fill=tk.BOTH, expand=True)
         tk.Label(box, wraplength=900, justify=tk.LEFT, font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b",
-                 text="The cube listens with its own microphone, but the visualizer animation itself came from the "
-                      "Tittle server under an ID and version. Like the clock, this only works if the cube still has "
-                      "it stored. Put the cube in music mode however you can, then read the ID with ♻️ Originals > "
-                      "'What is it playing now?'.").pack(anchor=tk.W, pady=(0, 10))
-        tk.Label(box, text="Microphone sensitivity (0 - 100%):", font=("Segoe UI", 9, "bold"), fg="#cbd5e1",
-                 bg="#1e293b").pack(anchor=tk.W)
-        self.music_sens = tk.Scale(box, from_=0, to=100, orient=tk.HORIZONTAL, bg="#1e293b", fg="#e2e8f0", highlightthickness=0)
-        self.music_sens.set(50)
-        self.music_sens.pack(fill=tk.X, pady=(0, 10))
-        r = tk.Frame(box, bg="#1e293b"); r.pack(anchor=tk.W)
-        self.music_style = tk.StringVar(value="1")
-        self.music_ver = tk.StringVar(value="1")
-        for lbl, var in (("Visualizer ID", self.music_style), ("Version", self.music_ver)):
-            tk.Label(r, text=lbl, font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b").pack(side=tk.LEFT)
-            tk.Entry(r, textvariable=var, width=8, font=("Consolas", 10), bg="#0f172a", fg="#38bdf8",
-                     insertbackground="white").pack(side=tk.LEFT, padx=(4, 12))
+                 text="The cube listens with its own microphone and runs the visualizer itself, so put it near the "
+                      "music. Pick a visualizer and press Start.").pack(anchor=tk.W, pady=(0, 6))
+        self.music_list, self.music_info = self._cm_list(box, "music", self.on_music)
+        r = tk.Frame(box, bg="#1e293b"); r.pack(fill=tk.X, pady=(8, 0))
+        tk.Label(r, text="Microphone sensitivity:", font=("Segoe UI", 9, "bold"), fg="#cbd5e1",
+                 bg="#1e293b").pack(side=tk.LEFT)
+        self.music_sens = tk.Scale(r, from_=0, to=100, orient=tk.HORIZONTAL, bg="#1e293b", fg="#e2e8f0",
+                                   highlightthickness=0, length=260)
+        self.music_sens.set(int(read_config(self.client.config_file).get("music_sensitivity", 50)))
+        self.music_sens.pack(side=tk.LEFT, padx=8)
+        r = tk.Frame(box, bg="#1e293b"); r.pack(anchor=tk.W, pady=(6, 0))
         tk.Button(r, text="🎵 Start music mode", bg="#8b5cf6", fg="white", font=("Segoe UI", 9, "bold"), bd=0,
                   padx=10, pady=5, cursor="hand2", command=self.on_music).pack(side=tk.LEFT)
+        tk.Button(r, text="📂 Import TittleDump folder…", bg="#334155", fg="white", font=("Segoe UI", 9, "bold"), bd=0,
+                  padx=10, pady=5, cursor="hand2", command=self.on_import_cm).pack(side=tk.LEFT, padx=6)
+        adv = tk.Frame(box, bg="#1e293b"); adv.pack(anchor=tk.W, pady=(8, 0))
+        tk.Label(adv, text="By ID:", font=("Segoe UI", 8), fg="#94a3b8", bg="#1e293b").pack(side=tk.LEFT)
+        self.music_style = tk.StringVar(value="1")
+        self.music_ver = tk.StringVar(value="1")
+        for lbl, var in (("visualizer", self.music_style), ("version", self.music_ver)):
+            tk.Label(adv, text=lbl, font=("Segoe UI", 8), fg="#94a3b8", bg="#1e293b").pack(side=tk.LEFT, padx=(6, 0))
+            tk.Entry(adv, textvariable=var, width=7, font=("Consolas", 9), bg="#0f172a", fg="#38bdf8",
+                     insertbackground="white").pack(side=tk.LEFT, padx=(4, 0))
 
     def on_music(self):
         try:
@@ -3538,7 +4070,16 @@ class TittleDesktopApp:
         except ValueError:
             messagebox.showerror("Bad ID", "ID and version must be numbers.")
             return
-        self.client.set_music_mode(style_id=sid, sensitivity=self.music_sens.get(), intensity=self.cur_intensity, version=ver)
+        sens = int(self.music_sens.get())
+        update_config(self.client.config_file, music_sensitivity=sens)
+        if self.live_clock_on:
+            self.toggle_live_clock()
+        a = self._cm_selected("music") or self._cm_by_id("music", sid, ver)
+        if a is not None and (a.anim_id, a.version) == (sid, ver):
+            self.client.set_music_mode(sid, sens, self.cur_intensity, ver, a.raw_binary,
+                                       None if a.raw_binary else a.frames, name=a.name)
+        else:
+            self.client.set_music_mode(style_id=sid, sensitivity=sens, intensity=self.cur_intensity, version=ver)
 
     # --------------------------------------------------------------------------
     # PICTURE -> LIGHT MODE (uses tittle_image.py, which needs Pillow)
@@ -3595,12 +4136,11 @@ class TittleDesktopApp:
         r = tk.Frame(c1, bg="#1e293b"); r.pack(fill=tk.X)
         lab(r, "Effect").pack(side=tk.LEFT)
         self.pic_effect = tk.StringVar(value="spin")
-        om = tk.OptionMenu(r, self.pic_effect, *it.EFFECTS, command=lambda v: self.pic_help.configure(text=it.EFFECTS[v]))
-        om.configure(bg="#334155", fg="white", bd=0, highlightthickness=0, width=8); om.pack(side=tk.LEFT, padx=4)
+        self._dropdown(r, self.pic_effect, list(it.EFFECTS),
+                       lambda v: self.pic_help.configure(text=it.EFFECTS[v])).pack(side=tk.LEFT, padx=4)
         lab(r, "Background").pack(side=tk.LEFT, padx=(8, 0))
         self.pic_bg = tk.StringVar(value="sparkle")
-        om = tk.OptionMenu(r, self.pic_bg, *it.BACKGROUNDS)
-        om.configure(bg="#334155", fg="white", bd=0, highlightthickness=0, width=8); om.pack(side=tk.LEFT, padx=4)
+        self._dropdown(r, self.pic_bg, list(it.BACKGROUNDS)).pack(side=tk.LEFT, padx=4)
         self.pic_keep = tk.BooleanVar(value=False)
         tk.Checkbutton(r, text="Keep picture background", variable=self.pic_keep, bg="#1e293b", fg="#e2e8f0",
                        selectcolor="#0f172a", activebackground="#1e293b", font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=8)
@@ -4108,8 +4648,18 @@ class TittleDesktopApp:
             return "Weekends"
         return " ".join(n for i, n in enumerate(self.DAY_NAMES) if days & (1 << i))
 
+    def _use_12h(self):
+        v = getattr(self, "sched_12h", None)
+        return bool(v.get()) if v is not None else bool(read_config(self.client.config_file).get("schedule_12h", True))
+
+    def _fmt_hm(self, h, m):
+        """A time as the Schedule tab shows it: 11:00 PM, or 23:00 in 24-hour mode."""
+        if self._use_12h():
+            return f"{(h % 12) or 12}:{m:02d} {'AM' if h < 12 else 'PM'}"
+        return f"{h:02d}:{m:02d}"
+
     def _timer_text(self, t):
-        hm = lambda v: f"{v[0]:02d}:{v[1]:02d}"
+        hm = lambda v: self._fmt_hm(int(v[0]), int(v[1]))
         act = t.get("action")
         if act == "off":
             what = f"off at {hm(t['start'])}"
@@ -4120,9 +4670,16 @@ class TittleDesktopApp:
             elif act == "mood":
                 what = f"{span} '{t.get('preset', {}).get('name', '?')}'"
             else:
-                what = f"{span} clock face {t.get('clock', {}).get('id', 1)}"
+                c = t.get("clock", {})
+                face = self._cm_by_id("clock", int(c.get("id", 1)), int(c.get("version", 1)))
+                what = f"{span} clock '{face.name}'" if face else f"{span} clock face {c.get('id', 1)}"
             what += f" at {round(t.get('intensity', 128) / 2.55)}%" + (" (follows ☀)" if t.get("follow") else "")
         return f"{'✅' if t.get('enabled') else '⏸'}  {self._days_text(t.get('days')):<14} {what}"
+
+    def _on_sched_fmt(self):
+        update_config(self.client.config_file, schedule_12h=bool(self.sched_12h.get()))
+        self.quick_night_btn.configure(text=f"🌙 Quick: off every night at {self._fmt_hm(23, 0)}")
+        self._refresh_timer_list()
 
     def _timer_packet(self, t, enabled=None):
         """(packet, label, frames, raw_binary) for one timer, like the official app builds them."""
@@ -4141,6 +4698,9 @@ class TittleDesktopApp:
             c = t.get("clock", {})
             pkt = TittleClient.build_animation_timer(tid, start, end, 1, 0, int(c.get("id", 1)), int(c.get("version", 1)),
                                                      inten, days, en, action=4)
+            face = self._cm_by_id("clock", int(c.get("id", 1)), int(c.get("version", 1)))
+            if face is not None and en:
+                return pkt, label, (None if face.raw_binary else face.frames), face.raw_binary
             return pkt, label, None, None
         p = t.get("preset", {})
         a = self._stock_by_id(p.get("anim_id"), p.get("version", 1))
@@ -4183,10 +4743,17 @@ class TittleDesktopApp:
         btn(row, "✏️ Edit…", self.on_edit_timer).pack(side=tk.LEFT, padx=4)
         btn(row, "⏯ On / off", self.on_toggle_timer).pack(side=tk.LEFT)
         btn(row, "🗑 Delete", self.on_delete_timer, "#991b1b").pack(side=tk.LEFT, padx=4)
-        btn(row, "🌙 Quick: off every night at 23:00", self.on_quick_night).pack(side=tk.LEFT, padx=(16, 0))
+        self.sched_12h = tk.BooleanVar(value=bool(read_config(self.client.config_file).get("schedule_12h", True)))
+        self.quick_night_btn = btn(row, f"🌙 Quick: off every night at {self._fmt_hm(23, 0)}", self.on_quick_night)
+        self.quick_night_btn.pack(side=tk.LEFT, padx=(16, 0))
         btn(row, "⏫ Send all to the cube", self.on_send_all_timers, "#10b981").pack(side=tk.RIGHT)
-        tk.Label(box, text="Each change is sent straight away. 'Send all' re-sends every timer (for a reset or new cube).",
-                 font=("Segoe UI", 8), fg="#94a3b8", bg="#1e293b").pack(anchor=tk.W, pady=(6, 0))
+        bottom = tk.Frame(box, bg="#1e293b")
+        bottom.pack(fill=tk.X, pady=(6, 0))
+        tk.Label(bottom, text="Each change is sent straight away. 'Send all' re-sends every timer (for a reset or new cube).",
+                 font=("Segoe UI", 8), fg="#94a3b8", bg="#1e293b").pack(side=tk.LEFT)
+        tk.Checkbutton(bottom, text="12-hour times (AM/PM)", variable=self.sched_12h, command=self._on_sched_fmt,
+                       bg="#1e293b", fg="#e2e8f0", selectcolor="#0f172a", activebackground="#1e293b",
+                       font=("Segoe UI", 9)).pack(side=tk.RIGHT)
         self._refresh_timer_list()
 
     def _refresh_timer_list(self):
@@ -4264,17 +4831,35 @@ class TittleDesktopApp:
                            activebackground="#1e293b", font=("Segoe UI", 9),
                            command=lambda: show_parts()).pack(side=tk.LEFT)
 
+        twelve = self._use_12h()
+
         def time_row(parent, text, hm):
+            """Hour + minute spinners, plus an AM/PM menu in 12-hour mode. Returns (row, get) where get() -> (h, m) 0-23."""
             row = tk.Frame(parent, bg="#1e293b")
             lab(row, text).pack(side=tk.LEFT)
-            hv, mv = tk.StringVar(value=f"{hm[0]:02d}"), tk.StringVar(value=f"{hm[1]:02d}")
-            for var, top in ((hv, 23), (mv, 59)):
-                tk.Spinbox(row, from_=0, to=top, textvariable=var, width=3, format="%02.0f", wrap=True,
-                           font=("Consolas", 11), bg="#0f172a", fg="#38bdf8", buttonbackground="#334155").pack(side=tk.LEFT)
-            return row, hv, mv
-        start_row, sh, sm = time_row(win, "Start at ", t.get("start", [18, 0]))
+            h24 = int(hm[0]) % 24
+            hv = tk.StringVar(value=f"{(h24 % 12) or 12}" if twelve else f"{h24:02d}")
+            mv = tk.StringVar(value=f"{int(hm[1]):02d}")
+            spin = dict(width=3, wrap=True, font=("Consolas", 11), bg="#0f172a", fg="#38bdf8", buttonbackground="#334155")
+            if twelve:
+                tk.Spinbox(row, from_=1, to=12, textvariable=hv, **spin).pack(side=tk.LEFT)
+            else:
+                tk.Spinbox(row, from_=0, to=23, textvariable=hv, format="%02.0f", **spin).pack(side=tk.LEFT)
+            lab(row, ":").pack(side=tk.LEFT)
+            tk.Spinbox(row, from_=0, to=59, textvariable=mv, format="%02.0f", **spin).pack(side=tk.LEFT)
+            ap = tk.StringVar(value="AM" if h24 < 12 else "PM")
+            if twelve:
+                self._dropdown(row, ap, ["AM", "PM"], width=4).pack(side=tk.LEFT, padx=(6, 0))
+
+            def get():
+                h, m = int(hv.get()), max(0, min(59, int(mv.get())))
+                if twelve:
+                    h = max(1, min(12, h)) % 12 + (12 if ap.get() == "PM" else 0)
+                return [max(0, min(23, h)), m]
+            return row, get
+        start_row, get_start = time_row(win, "Start at ", t.get("start", [18, 0]))
         start_row.pack(anchor=tk.W, pady=(8, 0))
-        end_row, eh, em = time_row(win, "Until      ", t.get("end", [23, 0]))
+        end_row, get_end = time_row(win, "Until      ", t.get("end", [23, 0]))
         end_row.pack(anchor=tk.W, pady=(4, 0))
 
         days_row = tk.Frame(win, bg="#1e293b"); days_row.pack(anchor=tk.W, pady=(8, 0))
@@ -4314,7 +4899,7 @@ class TittleDesktopApp:
                          and c["version"] == cur.get("version")), names[0] if names else "")
         pv = tk.StringVar(value=cur_name)
         lab(mood_row, "Preset:").pack(side=tk.LEFT)
-        cb = ttk.Combobox(mood_row, textvariable=pv, values=names, width=40, state="readonly")
+        cb = ttk.Combobox(mood_row, textvariable=pv, values=names, width=40, state="readonly", style="Drop.TCombobox")
         cb.pack(side=tk.LEFT, padx=6)
 
         # clock face
@@ -4326,7 +4911,18 @@ class TittleDesktopApp:
         tk.Entry(clock_row, textvariable=cid, width=7).pack(side=tk.LEFT, padx=4)
         lab(clock_row, "version").pack(side=tk.LEFT)
         tk.Entry(clock_row, textvariable=cver, width=4).pack(side=tk.LEFT, padx=4)
-        lab(clock_row, "(a face the cube already holds)").pack(side=tk.LEFT)
+        faces = {f"{a.name} (ID {a.anim_id} v{a.version})": a for a in self.cm_library.get("clock", [])}
+        if faces:
+            fv = tk.StringVar(value=next((n for n, a in faces.items() if str(a.anim_id) == cid.get()
+                                          and str(a.version) == cver.get()), "Choose a face…"))
+
+            def pick_face(name):
+                a = faces.get(name)
+                if a:
+                    cid.set(str(a.anim_id)); cver.set(str(a.version))
+            self._dropdown(clock_row, fv, list(faces), pick_face, width=30).pack(side=tk.LEFT, padx=6)
+        else:
+            lab(clock_row, "(a face the cube already holds)").pack(side=tk.LEFT)
 
         bright_row = tk.Frame(win, bg="#1e293b")
         lab(bright_row, "Brightness").pack(side=tk.LEFT)
@@ -4352,8 +4948,7 @@ class TittleDesktopApp:
 
         def save():
             try:
-                st = [max(0, min(23, int(sh.get()))), max(0, min(59, int(sm.get())))]
-                en = [max(0, min(23, int(eh.get()))), max(0, min(59, int(em.get())))]
+                st, en = get_start(), get_end()
             except ValueError:
                 messagebox.showerror("Time", "Please enter the times as numbers.", parent=win)
                 return
@@ -4413,7 +5008,7 @@ class TittleDesktopApp:
         fmt_row.pack(fill=tk.X, pady=(0, 6))
         tk.Label(fmt_row, text="Upload format:", font=("Segoe UI", 9, "bold"), fg="#cbd5e1", bg="#0f172a").pack(side=tk.LEFT)
         self.fmt_var = tk.StringVar(value=self.client.upload_format)
-        for val, txt in (("chunks", "Raw chunks 0x21-0x23 (default, works on Ben's cube)"),
+        for val, txt in (("chunks", "Raw chunks 0x21-0x23 (default, works on the real cube)"),
                          ("compressed", "Compressed 0x25 (official app, fw 2.5+)"), ("auto", "Auto (ask firmware)")):
             tk.Radiobutton(fmt_row, text=txt, variable=self.fmt_var, value=val, bg="#0f172a", fg="#e2e8f0",
                            selectcolor="#0f172a", activebackground="#0f172a", font=("Segoe UI", 9),
@@ -4504,27 +5099,6 @@ class TittleDesktopApp:
         self.orient_lbl.pack(side=tk.LEFT, padx=8)
         self._describe_orientation()
         self._init_wifi_setup(self.tab_settings)
-        tk.Label(self.tab_settings, text="Old app tools", font=("Segoe UI", 11, "bold"), fg="#f8fafc",
-                 bg="#0f172a").pack(anchor=tk.W, pady=(18, 0))
-        self.old_tools_var = tk.BooleanVar(value=bool(read_config(self.client.config_file).get("show_old_tools", False)))
-        tk.Checkbutton(self.tab_settings, variable=self.old_tools_var, command=self._apply_old_tools,
-                       text="Show the 🎵 Music tab and the clock's stored faces. They only work if the cube still has "
-                            "content from the old Tittle server, which Ben's cube doesn't.",
-                       bg="#0f172a", fg="#cbd5e1", selectcolor="#1e293b", activebackground="#0f172a",
-                       font=("Segoe UI", 9)).pack(anchor=tk.W, pady=(4, 0))
-        self._apply_old_tools(save=False)
-
-    def _apply_old_tools(self, save=True):
-        on = bool(self.old_tools_var.get())
-        if save:
-            update_config(self.client.config_file, show_old_tools=on)
-        if on:
-            self.notebook.insert(self.tab_files, self.tab_music)
-            self.notebook.tab(self.tab_music, state="normal")
-            self.clock_b_frame.pack(fill=tk.X)
-        else:
-            self.notebook.hide(self.tab_music)
-            self.clock_b_frame.pack_forget()
 
     def _init_wifi_setup(self, parent):
         tk.Label(parent, text="Connect a reset cube to Wi-Fi", font=("Segoe UI", 11, "bold"), fg="#f8fafc",
@@ -4732,9 +5306,17 @@ class TittleDesktopApp:
         lay.pack(fill=tk.X, pady=(6, 0))
         tk.Label(lay, text="Show Z layer:", font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b").pack(side=tk.LEFT)
         self.layer_var = tk.StringVar(value="All")
-        om = tk.OptionMenu(lay, self.layer_var, "All", *[str(z) for z in range(8)], command=lambda _: self.render_preview())
-        om.configure(bg="#334155", fg="white", activebackground="#475569", bd=0, highlightthickness=0, width=4)
-        om.pack(side=tk.LEFT, padx=6)
+        self._dropdown(lay, self.layer_var, ["All"] + [str(z) for z in range(8)],
+                       lambda _v: self._force_render(), width=5).pack(side=tk.LEFT, padx=6)
+
+    def _dropdown(self, parent, var, values, command=None, width=12):
+        """A read-only drop-down menu that looks like one (outlined box with an arrow button)."""
+        cb = ttk.Combobox(parent, textvariable=var, values=list(values), state="readonly", width=width,
+                          style="Drop.TCombobox", cursor="hand2")
+        if command:
+            cb.bind("<<ComboboxSelected>>", lambda e: command(var.get()))
+        cb.bind("<<ComboboxSelected>>", lambda e: cb.selection_clear(), add="+")
+        return cb
 
     def _int(self, var, default, lo, hi):
         try:
@@ -4824,20 +5406,39 @@ class TittleDesktopApp:
             return self.current.preview_ms
         return self._int(self.anim_interval, 100, 8, 2000)
 
+    # The preview runs on one timer: the frame advances by the wall clock (so it plays at the real speed even if
+    # drawing is slow), and only the cube view on the visible tab is drawn.
+    PREVIEW_FPS_MS = 16
+
     def _restart_preview(self):
-        if self.preview_job:
-            self.root.after_cancel(self.preview_job)
-            self.preview_job = None
-        self.render_preview()
-        if self.preview_playing:
-            self.preview_job = self.root.after(self._preview_ms(), self._tick)
+        self._pv_clock = time.time()
+        self._force_render()
+        if self.preview_job is None:
+            self.preview_job = self.root.after(self.PREVIEW_FPS_MS, self._tick)
 
     def _tick(self):
         self.preview_job = None
+        now = time.time()
+        changed = False
         if self.current and self.preview_playing:
-            self.preview_frame = (self.preview_frame + 1) % len(self.current.shown_frames)
+            ms = max(8, self._preview_ms())
+            last = getattr(self, "_pv_clock", now)
+            steps = int((now - last) * 1000 // ms)
+            if steps > 0:
+                n = len(self.current.shown_frames)
+                self.preview_frame = (self.preview_frame + steps) % n
+                self._pv_clock = last + steps * ms / 1000.0
+                if now - self._pv_clock > 1.0:          # fell far behind (window was hidden): don't race to catch up
+                    self._pv_clock = now
+                changed = n > 1
+        cam = self.cam
+        if cam["spin"] and not cam.get("drag"):
+            cam["yaw"] = (cam["yaw"] + 10.0 * (now - cam.get("t", now))) % 360
+            changed = True
+        cam["t"] = now
+        if changed:
             self.render_preview()
-            self.preview_job = self.root.after(self._int(self.anim_interval, 100, 8, 2000), self._tick)
+        self.preview_job = self.root.after(self.PREVIEW_FPS_MS, self._tick)
 
     def toggle_preview(self):
         self.preview_playing = not self.preview_playing
@@ -4849,26 +5450,83 @@ class TittleDesktopApp:
             if self.preview_playing:
                 self.toggle_preview()
             self.preview_frame = (self.preview_frame + d) % len(self.current.shown_frames)
-            self.render_preview()
+            self._force_render()
 
     def _make_cube_view(self, parent, W=320, H=330):
-        """A canvas drawing the 8x8x8 cube; every view shows the current preview frame."""
+        """A 3D view of the cube; every view shows the current preview frame. Drag to turn, scroll to zoom,
+        double-click to start or stop the slow spin."""
         sc = getattr(self, "ui_scale", 1.0)
         W, H = int(W * sc), int(H * sc)
-        canvas = tk.Canvas(parent, width=W, height=H, bg="#020617", highlightthickness=0)
-        items = [None] * 512
-        ox, oy, step, kx, ky = 28 * sc, H - 40 * sc, 27 * sc, 13 * sc, 11 * sc
-        for x, y, z in sorted(((x, y, z) for x in range(8) for y in range(8) for z in range(8)),
-                              key=lambda p: (-p[1], p[2], p[0])):
-            sx, sy, r = ox + x * step + y * kx, oy - z * step - y * ky, (6.0 - y * 0.4) * sc
-            items[voxel_index(x, y, z)] = canvas.create_oval(sx - r, sy - r, sx + r, sy + r, fill="#1e293b", outline="")
-        canvas.create_text(8 * sc, H - 10 * sc, anchor="w", fill="#64748b", font=("Segoe UI", 7),
-                           text="front face nearest · x → right · y ↗ back · z ↑")
+        canvas = tk.Canvas(parent, width=W, height=H, bg="#020617", highlightthickness=0, cursor="fleur")
         if not hasattr(self, "cube_views"):
             self.cube_views = []
-        self.cube_views.append((canvas, items))
-        self._views_changed = True
+        if not hasattr(self, "cam"):
+            cfg = read_config(self.client.config_file).get("preview_camera", {})
+            self.cam = {"yaw": float(cfg.get("yaw", -32.0)), "pitch": float(cfg.get("pitch", 20.0)),
+                        "zoom": float(cfg.get("zoom", 1.0)), "spin": bool(cfg.get("spin", False))}
+        view = {"canvas": canvas, "W": W, "H": H, "renderer": None, "photo": None, "items": None}
+        try:
+            from PIL import ImageTk
+            view["renderer"] = CubeRenderer(W, H)
+            view["ImageTk"] = ImageTk
+            view["img_item"] = canvas.create_image(0, 0, anchor="nw")
+        except Exception:                      # no Pillow: the flat dot view of older versions
+            view["renderer"] = None
+            items = [None] * 512
+            ox, oy, step, kx, ky = 28 * sc, H - 40 * sc, 27 * sc, 13 * sc, 11 * sc
+            for x, y, z in sorted(((x, y, z) for x in range(8) for y in range(8) for z in range(8)),
+                                  key=lambda p: (-p[1], p[2], p[0])):
+                sx, sy, r = ox + x * step + y * kx, oy - z * step - y * ky, (6.0 - y * 0.4) * sc
+                items[voxel_index(x, y, z)] = canvas.create_oval(sx - r, sy - r, sx + r, sy + r, fill="#1e293b",
+                                                                 outline="")
+            view["items"], view["last"] = items, [None] * 512
+        hint = ("drag to turn · scroll to zoom · double-click to spin" if view["renderer"]
+                else "front face nearest · x → right · y ↗ back · z ↑")
+        view["hint"] = canvas.create_text(8 * sc, H - 10 * sc, anchor="w", fill="#64748b", font=("Segoe UI", 7),
+                                          text=hint)
+        if view["renderer"]:
+            canvas.bind("<ButtonPress-1>", lambda e: self._cam_press(e))
+            canvas.bind("<B1-Motion>", lambda e: self._cam_drag(e))
+            canvas.bind("<ButtonRelease-1>", lambda e: self._cam_release())
+            canvas.bind("<Double-Button-1>", lambda e: self._cam_toggle_spin())
+            canvas.bind("<MouseWheel>", lambda e: self._cam_zoom(1 if e.delta > 0 else -1))
+            canvas.bind("<Button-4>", lambda e: self._cam_zoom(1))
+            canvas.bind("<Button-5>", lambda e: self._cam_zoom(-1))
+            canvas.bind("<Map>", lambda e: self._force_render())
+        self.cube_views.append(view)
         return canvas
+
+    def _cam_press(self, e):
+        self.cam["drag"] = (e.x, e.y, self.cam["yaw"], self.cam["pitch"])
+
+    def _cam_drag(self, e):
+        d = self.cam.get("drag")
+        if d:
+            self.cam["yaw"] = (d[2] + (e.x - d[0]) * 0.5) % 360
+            self.cam["pitch"] = max(-10.0, min(70.0, d[3] + (e.y - d[1]) * 0.4))
+            self.render_preview()
+
+    def _cam_release(self):
+        self.cam["drag"] = None
+        self._save_camera()
+
+    def _cam_zoom(self, step):
+        self.cam["zoom"] = max(0.6, min(1.8, self.cam["zoom"] * (1.08 if step > 0 else 1 / 1.08)))
+        self.render_preview()
+        self._save_camera()
+
+    def _cam_toggle_spin(self):
+        self.cam["spin"] = not self.cam["spin"]
+        if not self.cam["spin"]:
+            self._save_camera()
+
+    def _save_camera(self):
+        c = self.cam
+        try:
+            update_config(self.client.config_file, preview_camera={"yaw": round(c["yaw"], 1), "pitch": round(c["pitch"], 1),
+                                                                   "zoom": round(c["zoom"], 3), "spin": c["spin"]})
+        except Exception:
+            pass
 
     def _preview_panel(self, parent, hint="Click a preset to preview it here. Play sends it to the cube."):
         """A cube preview beside a preset list: shows whatever is in the preview (same as the Files tab)."""
@@ -4887,32 +5545,60 @@ class TittleDesktopApp:
         play.pack(anchor=tk.W, pady=(6, 0))
         return box
 
+    def _force_render(self):
+        for v in getattr(self, "cube_views", []):
+            v["key"] = None
+            if v.get("last"):
+                v["last"] = [None] * 512
+        self.render_preview()
+
     def render_preview(self):
         if not self.current or not getattr(self, "cube_views", None):
             return
         frames = self.current.shown_frames
-        frame = frames[self.preview_frame % len(frames)]
-        layer = self.layer_var.get()
+        fi = self.preview_frame % len(frames)
+        frame = frames[fi]
+        layer = self.layer_var.get() if hasattr(self, "layer_var") else "All"
         only_z = None if layer == "All" else int(layer)
-        last = getattr(self, "_last_fills", None)
-        if last is None or len(last) != 512:
-            last = self._last_fills = [None] * 512
-        g = LED_GAMMA
+        cam = self.cam
+        key = (id(self.current), fi, only_z, round(cam["yaw"], 2), round(cam["pitch"], 2), cam["zoom"])
+        for v in self.cube_views:
+            c = v["canvas"]
+            try:
+                if not c.winfo_viewable():
+                    continue
+            except tk.TclError:
+                continue
+            if v.get("key") == key:
+                continue
+            v["key"] = key
+            if v["renderer"]:
+                img = v["renderer"].render(frame, cam["yaw"], cam["pitch"], cam["zoom"], only_z, LED_GAMMA)
+                if v["photo"] is None:
+                    v["photo"] = v["ImageTk"].PhotoImage(img)
+                    c.itemconfig(v["img_item"], image=v["photo"])
+                    c.tag_raise(v["hint"])
+                else:
+                    v["photo"].paste(img)
+            else:
+                self._render_dots(v, frame, only_z)
+        if hasattr(self, "frame_lbl"):
+            self.frame_lbl.configure(text=f"frame {fi + 1}/{len(frames)}")
+
+    def _render_dots(self, v, frame, only_z):
+        """Fallback without Pillow: recolour the flat dots that changed."""
+        g, last, c = LED_GAMMA, v["last"], v["canvas"]
         for idx in range(512):
             r, gr, b = frame[idx * 3], frame[idx * 3 + 1], frame[idx * 3 + 2]
             if only_z is not None and idx // 64 != only_z:
                 fill = "#0b1220"
             elif r or gr or b:
-                fill = "#%02x%02x%02x" % (g[r], g[gr], g[b])   # LEDs make dim values look brighter than a screen does
+                fill = "#%02x%02x%02x" % (g[r], g[gr], g[b])
             else:
                 fill = "#1e293b" if (idx // 8) % 8 < 4 else "#162033"
-            if fill == last[idx] and not getattr(self, "_views_changed", False):
-                continue
-            last[idx] = fill
-            for canvas, items in self.cube_views:
-                canvas.itemconfig(items[idx], fill=fill)
-        self._views_changed = False
-        self.frame_lbl.configure(text=f"frame {self.preview_frame % len(frames) + 1}/{len(frames)}")
+            if fill != last[idx]:
+                last[idx] = fill
+                c.itemconfig(v["items"][idx], fill=fill)
 
     def on_click_sniff(self):
         ip = self.ip_entry.get().strip()

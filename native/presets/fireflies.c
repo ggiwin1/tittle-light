@@ -1,4 +1,4 @@
-/* Fireflies: soft glowing dots that wander through the cube, pulse, and leave fading trails. */
+/* Glowworms (shown under this name so it is not confused with the stock Fairies): soft glowing dots that wander through the cube, pulse, and leave fading trails. */
 #include "../tittle_sdk.h"
 #define N 7
 const uint32_t preset_timer = 3;

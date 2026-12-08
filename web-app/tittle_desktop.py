@@ -141,7 +141,7 @@ def is_data_not_ready(resp):
 # ─── Orientation ───
 # Everything in this app (presets, clock, previews, JSON/VOX files, the web editor) uses
 # x = left→right, y = front→back, z = bottom→top, index z*64 + y*8 + x.
-# Ben's real cube showed that the cube's own order is different: its slowest axis runs front→back and
+# The real cube showed that the cube's own order is different: its slowest axis runs front→back and
 # the middle axis is vertical. Frames are converted only at the wire (to_device / from_device), and the
 # Debug tab has a test pattern plus flip/mirror switches in case a cube is wired differently.
 ORIENTATION = {"layout": "upright", "flip_v": False, "mirror_x": False, "tilt": 0, "turn": 0}
@@ -174,7 +174,7 @@ def _device_perm():
                         v = 7 - zz if key[1] else zz
                         perm.append(v * 64 + yy * 8 + xx)      # the old (r5 and earlier) layout
                     else:
-                        # Ben's cube (r6-r8 tests): front->back slowest, then height counted from the TOP, then x.
+                        # Real cube (r6-r8 tests): front->back slowest, then height counted from the TOP, then x.
                         v = zz if key[1] else 7 - zz
                         perm.append(yy * 64 + v * 8 + xx)
         _PERM_CACHE[key] = perm
@@ -335,7 +335,7 @@ class TittleClient:
         self.fw_version = None          # (high, low) from the 60 02 status reply
         self.last_action = None         # (method name, args, kwargs) of the last thing shown on the cube
         self.on_user_action = None      # called with (method, args) whenever something new is shown
-        # "chunks" (0x21-0x23) is what worked on Ben's cube in the first real test (2026-11-08).
+        # "chunks" (0x21-0x23) is what worked on the real cube in the first real test (2026-11-08).
         # "compressed" (0x25) is what the official app uses on firmware 2.5+; "auto" follows the app's rule.
         self.upload_format = read_config(config_file).get("upload_format", "chunks")
         self.load_saved_ip()
@@ -3161,7 +3161,7 @@ class TittleDesktopApp:
         fmt_row.pack(fill=tk.X, pady=(0, 6))
         tk.Label(fmt_row, text="Upload format:", font=("Segoe UI", 9, "bold"), fg="#cbd5e1", bg="#0f172a").pack(side=tk.LEFT)
         self.fmt_var = tk.StringVar(value=self.client.upload_format)
-        for val, txt in (("chunks", "Raw chunks 0x21-0x23 (default, works on Ben's cube)"),
+        for val, txt in (("chunks", "Raw chunks 0x21-0x23 (default, works on the real cube)"),
                          ("compressed", "Compressed 0x25 (official app, fw 2.5+)"), ("auto", "Auto (ask firmware)")):
             tk.Radiobutton(fmt_row, text=txt, variable=self.fmt_var, value=val, bg="#0f172a", fg="#e2e8f0",
                            selectcolor="#0f172a", activebackground="#0f172a", font=("Segoe UI", 9),
