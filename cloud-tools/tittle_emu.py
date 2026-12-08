@@ -19,6 +19,11 @@ What the programs expect (worked out from the 126 stock programs):
     +0x684 fill(rgb)          +0x690 begin()          +0x694 show()
   Program coordinates: x left->right, y bottom->top, z front->back.
 - 0x08004341(6, n) arms the redraw timer (n = ticks), 0x08004331(6) returns 0 once it has run out.
+- 0x08004351(state): the firmware's state struct, filled in before every call. Known fields (from the 19 clock
+  and music programs): +5 hour, +6 minute, +7 second (clock faces); +8..+0x17 eight u16 sound levels, bass first,
+  about 0-400 (music visualisers); +0x1D sensitivity; +0x20 intensity.
+- The cube struct's function table ends at +0x694: programs keep their own globals right after it (r18 fix: the
+  emulator used to write past it and wreck those, which broke Radiant, Atom, Color Ball and others).
 Helpers we don't know (a handful of programs use them) return 0.
 """
 import math
@@ -41,7 +46,7 @@ def _s(u):
 class CubeProgram:
     """Emulate one program. frames() yields 1536-byte frames in program order (x*64 + y*8 + z)."""
 
-    def __init__(self, blob, max_steps=50_000_000):
+    def __init__(self, blob, max_steps=50_000_000, inputs=None):
         from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_HOOK_CODE, UC_HOOK_MEM_READ_UNMAPPED, \
             UC_HOOK_MEM_WRITE_UNMAPPED
         from unicorn import arm_const as A
@@ -65,8 +70,26 @@ class CubeProgram:
         self.buf = bytearray(1536)
         self.shown = []
         self.timer = 10
+        self.inputs = inputs or {}       # {"time": (h, m, s), "bands": [8 levels], "intensity": n, "sensitivity": n}
+        self.insns = 0                  # rough instruction count, for how long a tick takes on the cube's 72 MHz CPU
+        from unicorn import UC_HOOK_BLOCK
+        mu.hook_add(UC_HOOK_BLOCK, self._count, begin=BLOB, end=BLOB + 0x40000)
         self._reset()
         self._call(0)
+
+    def _count(self, mu, addr, size, ud):
+        self.insns += max(1, size // 3)
+
+    def _fill_state(self, addr):
+        inp, mu = self.inputs, self.mu
+        if "time" in inp:
+            mu.mem_write(addr + 5, bytes(int(v) & 0xFF for v in inp["time"]))
+        if "bands" in inp:
+            mu.mem_write(addr + 8, struct.pack("<8H", *[max(0, min(65535, int(v))) for v in inp["bands"]]))
+        if "sensitivity" in inp:
+            mu.mem_write(addr + 0x1D, bytes([int(inp["sensitivity"]) & 0xFF]))
+        if "intensity" in inp:
+            mu.mem_write(addr + 0x20, bytes([int(inp["intensity"]) & 0xFF]))
 
     # ---- firmware side ----
     def _inb(self, x, y, z):
@@ -92,9 +115,11 @@ class CubeProgram:
         r = [mu.reg_read(x) for x in (A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3)]
         if addr in (0x08004330, 0x08004340, 0x08004350, 0x08004370):
             if addr == 0x08004370:                                  # register the cube: fill in our functions
-                for off in range(0x640, 0x700, 4):
+                for off in range(0x640, 0x698, 4):     # the struct ends here: programs keep globals right after it
                     mu.mem_write(r[0] + off, struct.pack("<I", (_STUB + off) | 1))
                 mu.mem_write(r[0] + 0x650, struct.pack("<I", 8))
+            elif addr == 0x08004350:
+                self._fill_state(r[0])
             elif addr == 0x08004340 and r[0] == 6:
                 self.timer = r[1]
             mu.reg_write(A.UC_ARM_REG_R0, 0)
@@ -181,21 +206,83 @@ def program_to_app_order(frame):
     return bytes(out)
 
 
-def preview(blob, seconds=6.0, fps=25, min_tick_ms=10, max_ticks=4000, time_budget=90.0):
-    """Frames (app order) for a preview at `fps`, assuming the cube redraws every max(timer, min_tick_ms) ms.
-    Returns (frames, frame_ms)."""
+def fake_clock(t_ms, start=(10, 8, 30)):
+    """A clock for previews: starts at 10:08:30 and runs."""
+    secs = start[0] * 3600 + start[1] * 60 + start[2] + int(t_ms // 1000)
+    return ((secs // 3600) % 24, (secs // 60) % 60, secs % 60)
+
+
+def fake_music(t_ms, bpm=118):
+    """Eight sound levels (bass first, 0-~400) of a made-up song: a kick on every beat, a snare on 2 and 4,
+    a wandering melody in the middle and hi-hats on top, with phrases that build up and drop."""
+    beat = t_ms / (60000.0 / bpm)
+    ph = beat % 1.0
+    bar = int(beat) % 4
+    phrase = (beat / 16.0) % 1.0
+    energy = 0.55 + 0.45 * math.sin(math.pi * phrase) ** 2
+    kick = math.exp(-ph * 6.0)
+    snare = math.exp(-ph * 9.0) if bar in (1, 3) else 0.0
+    hat = math.exp(-((beat * 2) % 1.0) * 12.0)
+    mel = [0.5 + 0.5 * math.sin(t_ms / 900.0 + k * 1.3) * math.sin(t_ms / 2300.0 + k) for k in range(8)]
+    rnd = [((int(t_ms / 50) * 2654435761 + k * 40503) >> 7) % 100 / 100.0 for k in range(8)]
+    out = []
+    for k in range(8):
+        v = (kick * max(0.0, 1.0 - k / 3.0) * 1.0 + snare * (0.6 if 2 <= k <= 5 else 0.2)
+             + hat * (0.7 if k >= 6 else 0.0) + mel[k] * (0.45 if 2 <= k <= 6 else 0.15) + rnd[k] * 0.12)
+        out.append(int(380 * energy * min(1.0, v)))
+    return out
+
+
+def _loop_length(frames, fps):
+    """Frames before the animation repeats itself exactly (after its first second), or None."""
+    n, w, s = len(frames), max(4, fps), fps
+    if n < s + 2 * w:
+        return None
+    probe = frames[s:s + w]
+    if len(set(probe)) < 2:
+        return None
+    for p in range(fps, n - s - w + 1):
+        if frames[s + p:s + p + w] == probe:
+            return p
+    return None
+
+
+def preview(blob, seconds=20.0, fps=20, kind=None, show_ms=20.0, time_budget=300.0):
+    """Frames (app order) for a preview at `fps` and the frame time in ms.
+    Timing model (r18, checked against a real cube by eye): a tick takes the longest of its timer (1 ms units),
+    its computing time (about 50 000 instructions per ms) and 20 ms for every frame it shows.
+    kind "clock" feeds a running clock, "music" a made-up song. Stops early at an exact loop."""
     import time
     t0 = time.time()
-    prog = CubeProgram(blob, max_steps=5_000_000)
+    inputs = {"intensity": 255, "sensitivity": 50}
+    if kind == "clock":
+        inputs["time"] = fake_clock(0)
+    elif kind == "music":
+        inputs["bands"] = fake_music(0)
+    prog = CubeProgram(blob, max_steps=60_000_000, inputs=inputs)
     want = int(seconds * fps)
     frames, t_ms, next_ms, last = [], 0.0, 0.0, bytes(1536)
-    ticks = 0
-    while len(frames) < want and ticks < max_ticks and time.time() - t0 < time_budget:
-        for f in prog.tick():
-            last = f
-        ticks += 1
-        t_ms += max(prog.timer, min_tick_ms)
-        while t_ms >= next_ms and len(frames) < want:
+    events = []
+    while len(frames) < want and time.time() - t0 < time_budget:
+        if kind == "clock":
+            inputs["time"] = fake_clock(t_ms)
+        elif kind == "music":
+            inputs["bands"] = fake_music(t_ms)
+        prog.insns = 0
+        shown = prog.tick()
+        cost = max(float(prog.timer), prog.insns / 50000.0, show_ms * len(shown), 1.0)
+        for k, f in enumerate(shown):
+            events.append((t_ms + (k + 1) * cost / len(shown), f))
+        t_ms += cost
+        while events and events[0][0] <= next_ms:
+            last = events.pop(0)[1]
+        while next_ms <= t_ms and len(frames) < want:
+            while events and events[0][0] <= next_ms:
+                last = events.pop(0)[1]
             frames.append(program_to_app_order(last))
             next_ms += 1000.0 / fps
+    if kind is None:
+        p = _loop_length(frames, fps)
+        if p:
+            frames = frames[fps:fps + p]
     return frames, int(round(1000 / fps))

@@ -1,6 +1,7 @@
 """Build the desktop app's built-in stock presets and their previews.
 
     python make_stock_bundle.py TittleDump-YYYYMMDD-HHMMSS [native_build_dir]
+    python make_stock_bundle.py --patch ID [ID...]     (re-make some previews only)
 
 Writes desktop-app/stock/stock_presets.json.gz (the 138 presets, programs included),
 desktop-app/stock/clock_music.json.gz (clock faces and music visualisers, when the dump has them: r17 dump script)
@@ -19,14 +20,27 @@ GROUP_TYPES = {0: "Emoji", 1: "Mood"}
 
 
 def _preview(job):
-    key, blob = job
+    key, blob, kind = job
     try:
-        frames, ms = tittle_emu.preview(blob, seconds=8.0, fps=25)
+        frames, ms = tittle_emu.preview(blob, kind=kind)
     except Exception as e:                                     # noqa: BLE001
         return key, None, 0, str(e)
     if not any(any(f) for f in frames):
         return key, None, 0, "draws nothing without input"
+    if kind is None and len(frames) >= 400 and _slow_fade(frames):
+        # a slow colour change (Radiant, Sunrise...) takes minutes on the cube: preview 10 minutes at 4 frames a second
+        try:
+            frames, ms = tittle_emu.preview(blob, seconds=600.0, fps=4, time_budget=900.0)
+        except Exception:                                      # noqa: BLE001
+            pass
     return key, frames, ms, ""
+
+
+def _slow_fade(frames):
+    """True when the frames change only a little from one to the next (a slow fade that needs a longer preview)."""
+    diffs = [sum(abs(a - b) for a, b in zip(f, g)) / 1536.0 for f, g in zip(frames[20::4], frames[21::4])]
+    drift = sum(abs(a - b) for a, b in zip(frames[20], frames[-1])) / 1536.0      # it does change over time
+    return sum(diffs) / max(1, len(diffs)) < 0.25 and drift > 1.0
 
 
 def write_previews(items, path):
@@ -91,7 +105,36 @@ def clock_music_pack(dump):
             "frame_order": "device", "animations": anims} if anims else None
 
 
+def patch_previews(ids):
+    """Re-make the previews of some programs only (by anim ID) in the existing previews.bin."""
+    import zlib
+    path = os.path.join(OUT, "previews.bin")
+    blob = open(path, "rb").read()
+    n, = struct.unpack_from("<H", blob, 4)
+    pos, items = 6, {}
+    for _ in range(n):
+        aid, ver, ms, nf, size = struct.unpack_from("<IHHHI", blob, pos)
+        raw = zlib.decompress(blob[pos + 14:pos + 14 + size])
+        items[(aid, ver)] = (ms, [raw[i * 1536:(i + 1) * 1536] for i in range(nf)])
+        pos += 14 + size
+    progs = {}
+    for f in ("stock_presets.json.gz", "native_presets.json.gz"):
+        with gzip.open(os.path.join(OUT, f), "rt", encoding="utf-8") as fh:
+            for a in json.load(fh)["animations"]:
+                if a.get("raw_binary_b64"):
+                    progs[a["anim_id"]] = ((a["anim_id"], a.get("anim_version") or 1), base64.b64decode(a["raw_binary_b64"]))
+    jobs = [(progs[i][0], progs[i][1], None) for i in ids if i in progs]
+    with Pool(os.cpu_count()) as pool:
+        for key, frames, ms, err in pool.imap_unordered(_preview, jobs):
+            print(key, f"{len(frames)} frames at {ms} ms" if frames else f"no preview ({err})", flush=True)
+            if frames:
+                items[key] = (ms, frames)
+    write_previews([(k[0], k[1], v[0], v[1]) for k, v in sorted(items.items())], path)
+
+
 def main():
+    if sys.argv[1] == "--patch":
+        return patch_previews([int(a) for a in sys.argv[2:]])
     dump = sys.argv[1]
     native_dir = sys.argv[2] if len(sys.argv) > 2 else None
     os.makedirs(OUT, exist_ok=True)
@@ -109,24 +152,25 @@ def main():
     with gzip.open(os.path.join(OUT, "stock_presets.json.gz"), "wt", encoding="utf-8") as fh:
         json.dump(pack, fh, separators=(",", ":"))
 
-    jobs = [((a["anim_id"], a.get("anim_version") or 1), base64.b64decode(a["raw_binary_b64"]))
+    jobs = [((a["anim_id"], a.get("anim_version") or 1), base64.b64decode(a["raw_binary_b64"]), None)
             for a in pack["animations"] if a.get("raw_binary_b64")]
     cm = clock_music_pack(dump)
     if cm:
         with gzip.open(os.path.join(OUT, "clock_music.json.gz"), "wt", encoding="utf-8") as fh:
             json.dump(cm, fh, separators=(",", ":"))
         print(f"{len(cm['animations'])} clock faces / music visualisers bundled")
-        jobs += [((a["anim_id"], a["anim_version"]), base64.b64decode(a["raw_binary_b64"]))
-                 for a in cm["animations"] if a.get("raw_binary_b64") and a["kind"] == "clock"]
+        jobs += [((a["anim_id"], a["anim_version"]), base64.b64decode(a["raw_binary_b64"]), a["kind"])
+                 for a in cm["animations"] if a.get("raw_binary_b64")]
     natives = []
     if native_dir:
         meta = json.load(open(os.path.join(native_dir, "native_presets.json")))
         for n in meta["animations"]:
-            jobs.append(((n["anim_id"], n["anim_version"]), base64.b64decode(n["raw_binary_b64"])))
+            jobs.append(((n["anim_id"], n["anim_version"]), base64.b64decode(n["raw_binary_b64"]), None))
             natives.append(n)
         with gzip.open(os.path.join(OUT, "native_presets.json.gz"), "wt", encoding="utf-8") as fh:
             json.dump(meta, fh, separators=(",", ":"))
     items = []
+    jobs.sort(key=lambda j: -len(j[1]))       # big programs first, they take longest
     with Pool(os.cpu_count()) as pool:
         for key, frames, ms, err in pool.imap_unordered(_preview, jobs):
             print(key, "ok" if frames else f"no preview ({err})", flush=True)
