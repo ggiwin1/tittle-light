@@ -1,4 +1,4 @@
-# Tittle Light Kit for Ben
+# Tittle Light Kit
 
 Everything you need to run your Tittle Light cube now that the official cloud app is dead.
 Your computer and the cube must be on the same Wi-Fi.
