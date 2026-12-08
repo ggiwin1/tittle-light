@@ -6,10 +6,10 @@ cd "$(dirname "$0")"
 PY=${PYTHON:-python3}
 "$PY" -m venv .build-venv
 . .build-venv/bin/activate
-pip install --upgrade pip pyinstaller pillow
+pip install --upgrade pip pyinstaller pillow pystray
 pyinstaller --noconfirm --clean --windowed --name TittleLight --icon icon.png \
     --osx-bundle-identifier com.claudeandchad.tittlelight \
-    --paths . --hidden-import tittle_image --add-data "stock:stock" tittle_desktop.py
+    --paths . --hidden-import tittle_image --hidden-import tittle_formula --hidden-import pystray._darwin --add-data "icon.png:." --add-data "stock:stock" tittle_desktop.py
 cd dist && ditto -c -k --keepParent TittleLight.app TittleLight-mac.zip
 echo
 echo "Done. Your app is dist/TittleLight.app (zipped: dist/TittleLight-mac.zip)."

@@ -11,13 +11,20 @@ CFLAGS = ["-target", "thumb-freestanding-eabi", "-mcpu=cortex_m3", "-mfloat-abi=
           "-fno-builtin", "-nostdlib", "-fno-pic", "-ffunction-sections", "-Wall", "-Werror"]
 
 
-def build(src, out_dir):
+def build(src, out_dir, opt=None):
     name = os.path.splitext(os.path.basename(src))[0]
     elf = os.path.join(out_dir, name + ".elf")
     binp = os.path.join(out_dir, name + ".bin")
+    if opt:                      # this file alone at another optimisation level (the start-up code must stay small)
+        obj = os.path.join(out_dir, name + ".o")
+        subprocess.check_call(ZIG + ["cc", "-c"] + [opt if f == "-Os" else f for f in CFLAGS] + [src, "-o", obj])
+        src_in = obj
+    else:
+        src_in = src
     subprocess.check_call(ZIG + ["cc"] + CFLAGS + ["-T", os.path.join(HERE, "link.ld"), "-Wl,--gc-sections", "-Wl,-e,tittle_entry",
-                                                   os.path.join(HERE, "start.c"), os.path.join(HERE, "lib.c"), src,
-                                                   "-o", elf])
+                                                   os.path.join(HERE, "start.c"), os.path.join(HERE, "lib.c"), src_in]
+                          + ([os.path.join(HERE, "fx.c")] if '"../fx.h"' in open(src).read() else [])
+                          + ["-o", elf])
     open(binp, "wb").write(elf_to_flash_image(open(elf, "rb").read()))
     return binp
 
@@ -76,7 +83,71 @@ PRESETS = {
     "campfire":  (9102, 1, "Campfire", "Embers and flickering flames rising from the floor, with sparks"),
     "fireflies": (9103, 1, "Glowworms", "Warm glowing dots drifting and pulsing, leaving soft trails"),
     "plasma":    (9104, 1, "Plasma Flow", "Soft rainbow plasma flowing through the whole cube"),
+    # r18
+    "ocean": (9105, 1, "Ocean Swell", "Deep blue water with rolling swells, a lighter cyan surface and white foam on the crests"),
+    "rainstorm": (9106, 1, "Rainstorm", "Blue raindrops fall and splash into rings on the floor; now and then lightning lights the cube"),
+    "snowfall": (9107, 1, "Snowfall", "Soft white flakes drift and sway down and settle on the floor, where a blanket of snow builds and slowly melts"),
+    "lavaflow": (9108, 1, "Lava Flow", "Glowing blobs of molten rock rise and sink, merging like a lava lamp, red through orange"),
+    "starfield": (9109, 1, "Starfield", "Stars rush out of the back of the cube toward you, as if flying through space"),
+    "heartbeat": (9110, 1, "Heartbeat", "A red heart in the middle of the cube beats with a double thump, glowing out on every beat"),
+    "neonrain": (9111, 1, "Neon Rain", "Streaks of every colour of the rainbow pour down the cube with glowing trails"),
+    "helix": (9112, 1, "Double Helix", "Two strands of a DNA spiral twist round each other, joined by coloured rungs"),
+    "tornado": (9113, 1, "Tornado", "A whirling funnel of grey and blue debris, narrow at the floor and wide at the top, wandering about"),
+    "ripple": (9114, 1, "Pond Ripple", "Drops land on a calm pool in the middle of the cube and send rings of colour out to the edges"),
+    "breathe": (9115, 1, "Breathing Glow", "The whole cube slowly breathes in and out, drifting through soft pastel colours"),
+    "galaxy": (9116, 1, "Spiral Galaxy", "A slowly turning spiral of stars with a bright golden core, seen edge-on and tilted"),
+    "fireworks": (9117, 1, "Fireworks Show", "Rockets climb from the floor and burst into spheres of coloured sparks that fall and fade"),
+    "coderain": (9118, 1, "Digital Rain", "Green code streams down every column at its own pace, with a bright leading glyph"),
+    "sunrise": (9119, 1, "Sunrise", "A glowing sun climbs through a sky that turns from deep night blue to warm morning gold, then sets again"),
+    "bubbles": (9120, 1, "Bubbles", "See-through bubbles in soft colours wobble up through the water and pop at the top"),
+    "pinwheel": (9121, 1, "Pinwheel", "Rainbow blades spin around the middle of the cube, sweeping colour through every layer"),
+    "nested": (9122, 1, "Nested Cubes", "Wire-frame cubes grow out of the centre one inside the other, each a new colour"),
+    "orbits": (9123, 1, "Orbits", "A yellow sun in the middle with three coloured planets circling it on tilted orbits, leaving faint trails"),
+    "comets": (9124, 1, "Comets", "Three bright comets loop through the cube on curving paths, dragging long fading tails"),
+    "thunder": (9125, 1, "Thunderclouds", "Dark rolling clouds fill the top of the cube and flicker with lightning that forks to the floor"),
+    "twinkle": (9126, 1, "Twinkle", "Hundreds of tiny stars fade in and out at random in warm and cool white, like a clear night sky"),
+    "candy": (9127, 1, "Candy Stripes", "Diagonal pink, white and mint stripes wind around the cube like a spinning candy cane"),
+    "jellyfish": (9128, 1, "Jellyfish", "A glowing violet jellyfish pulses its bell and drifts upward, trailing wavy tentacles, then sinks back down"),
+    "meteors": (9129, 1, "Meteor Shower", "Streaks of light slant across the cube from the top corner, each with a short glowing tail"),
+    "sinesheet": (9130, 1, "Sine Surface", "A rainbow sheet ripples like a flag in the wind through the middle of the cube"),
+    "gyroscope": (9131, 1, "Gyroscope", "Three coloured rings spin about different axes around a white centre, crossing and weaving"),
+    "hourglass": (9132, 1, "Hourglass", "Golden sand trickles from the top half into the bottom, then the glass turns over and it starts again"),
+    "blocks": (9133, 1, "Falling Blocks", "Coloured blocks drop from the sky and stack up on the floor; when a layer is full it flashes and clears"),
+    "plasmaball": (9134, 1, "Lightning Ball", "Like a plasma globe, violet sparks crackle out from a glowing core to the glass"),
+    "colorwash": (9135, 1, "Colour Wash", "Soft bands of colour flow upward from the floor, one layer at a time, endlessly blending"),
+    "snake3d": (9136, 1, "Rainbow Snake", "A long rainbow snake slithers through all three dimensions, turning before it hits the walls"),
 }
+
+
+def build_player(out_dir):
+    """The Preset Generator's formula player: build it, check it draws exactly what the app's preview draws,
+    and put it in desktop-app/stock/formula_player.bin."""
+    import shutil
+    sys.path.insert(0, os.path.join(HERE, "..", "desktop-app"))
+    import tittle_formula as F
+    import tittle_emu
+    with open(os.path.join(HERE, "player", "formula_tables.h"), "w", newline="\n") as fh:
+        fh.write(F.c_tables())
+    b = build(os.path.join(HERE, "player", "formula.c"), out_dir, "-O2")
+    player = open(b, "rb").read()
+    check(player, ticks=20)
+    for name, _d, text in F.EXAMPLES:
+        mode, code = F.parse(text)
+        p = tittle_emu.CubeProgram(F.pack(player, mode, code))
+        emu = []
+        while len(emu) < 4:
+            emu += p.tick()
+        for k, want in enumerate(F.render(mode, code, 4)):
+            got = bytearray(1536)
+            for x in range(8):
+                for y in range(8):
+                    for z in range(8):
+                        got[(y * 64 + z * 8 + x) * 3:(y * 64 + z * 8 + x) * 3 + 3] = emu[k][(x * 64 + y * 8 + z) * 3:(x * 64 + y * 8 + z) * 3 + 3]
+            if bytes(got) != want:
+                raise SystemExit(f"formula player and app preview differ on '{name}' frame {k}")
+        print(f"formula player: '{name}' matches the app preview, about {p.insns // len(emu)} instructions a frame")
+    shutil.copy(b, os.path.join(HERE, "..", "desktop-app", "stock", "formula_player.bin"))
+    print(f"formula_player.bin: {len(player)} bytes -> desktop-app/stock/")
 
 
 def main():
@@ -98,6 +169,7 @@ def main():
                       "interval_ms": 5000, "intensity": 255, "opcode": "0x50", "anim_id": aid, "anim_version": ver,
                       "raw_interval": 244, "group_name": "Experimental", "group_kind": "Native",
                       "raw_binary_b64": base64.b64encode(blob).decode(), "frames": 1})
+    build_player(out_dir)
     json.dump({"format": "tittle-animation-pack", "version": 1, "source": "native/ (made for Tittle by Claude and Chad)",
                "animations": anims}, open(os.path.join(out_dir, "native_presets.json"), "w"), indent=1)
 

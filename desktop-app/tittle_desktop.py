@@ -89,7 +89,7 @@ if getattr(sys, "frozen", False):   # packaged .exe / .app: keep settings in the
 else:
     CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tittle_config.json")
 
-APP_VERSION = "2026.12.08-r17"
+APP_VERSION = "2026.12.08-r18"
 FRAME_BYTES = 512 * 3
 LED_GAMMA = [0] + [max(24, int(round(255 * (v / 255) ** 0.45))) for v in range(1, 256)]   # preview only
 OPCODE_PAINT = 0x90
@@ -1943,6 +1943,27 @@ STOCK_GROUP_ORDER = ["Mood", "Soothe", "Game", "Expression", "Festive", "Food & 
 EXPERIMENTAL_GROUP = "Experimental"     # our own on-cube programs (native/), kept apart from the stock ones
 
 
+_DESCRIPTIONS = None
+
+
+def stock_description(anim_id, name, emoji=False):
+    """The built-in description of a stock preset (stock/descriptions.json; the cloud had none)."""
+    global _DESCRIPTIONS
+    if _DESCRIPTIONS is None:
+        _DESCRIPTIONS = {}
+        p = data_path("stock", "descriptions.json")
+        try:
+            if p:
+                with open(p, encoding="utf-8") as fh:
+                    _DESCRIPTIONS = json.load(fh)
+        except Exception:
+            _DESCRIPTIONS = {}
+    d = _DESCRIPTIONS.get("by_id", {}).get(str(anim_id))
+    if not d and emoji:
+        d = _DESCRIPTIONS.get("by_name", {}).get(name)
+    return d or ""
+
+
 def load_stock_presets():
     """All bundled presets: [(group name, Animation)], the 138 stock ones plus our native programs."""
     import gzip
@@ -1967,8 +1988,9 @@ def load_stock_presets():
             if "constellation" in group.lower():
                 group = "Constellations"
             an.group = group
-            an.description = meta.get("description", "")
+            is_emoji = an.name.startswith("Emoji · ")
             an.name = re.sub(r"^(Mood|Emoji) · ", "", an.name)
+            an.description = meta.get("description", "") or stock_description(an.anim_id, an.name, is_emoji)
             out.append((group, an))
     rank = {g: i for i, g in enumerate(STOCK_GROUP_ORDER)}
     out.sort(key=lambda ga: (rank.get(ga[0], 99), ga[0]))
@@ -2491,7 +2513,7 @@ def load_clock_music(config_file):
                 continue
             seen.add((an.anim_id, an.version))
             an.group = m.get("group_name", kind.title())
-            an.description = m.get("description", "")
+            an.description = m.get("description", "") or stock_description(an.anim_id, an.name)
             out[kind].append(an)
     return out
 
@@ -2807,7 +2829,6 @@ class TittleDesktopApp:
         self.preview_playing = True
         self.preview_job = None
 
-        self.preset_registry = []        # (title, generator) for every preset card, used by the tray menu
         self.previews = PreviewStore()
         self.stock = load_stock_presets()
         self.cm_library = load_clock_music(self.client.config_file)
@@ -2897,12 +2918,10 @@ class TittleDesktopApp:
             act = ("play_stored", (aid, ver, mode if mode in (0x20, 0x50, 0x90) else OPCODE_MOOD,
                                    info.get("intensity") or self.cur_intensity), {"name": name})
             if name:
-                entry = next(((t, g) for grp, t, g in self.preset_registry if t == name.replace("🆕 ", "")), None)
+                entry = next((e for e in self._custom_entries() if e.kind == "gen"
+                              and e.name == re.sub(r"^🆕 ", "", name)), None)
                 if entry:
-                    try:
-                        self.preview_generator(entry[0], entry[1])
-                    except Exception:
-                        pass
+                    self.preview_entry(entry)
         cl.last_action = cl.last_on_action = act
         if info.get("intensity"):
             self.cur_intensity = info["intensity"]
@@ -2935,7 +2954,9 @@ class TittleDesktopApp:
             if not getattr(self, "_tray_hint_shown", False):
                 self._tray_hint_shown = True
                 try:
-                    self.tray.notify("Still running in the system tray. Right-click the icon and choose Quit to exit.",
+                    self.tray.notify("Still running in the menu bar. Click the cube icon and choose Quit to exit."
+                                     if sys.platform == "darwin" else
+                                     "Still running in the system tray. Right-click the icon and choose Quit to exit.",
                                      "Tittle Light")
                 except Exception:
                     pass
@@ -3030,14 +3051,8 @@ class TittleDesktopApp:
             except Exception:
                 pass
 
-    def _setup_tray(self):
-        if sys.platform != "win32":
-            return
-        try:
-            import pystray
-            from PIL import Image, ImageDraw
-        except ImportError:
-            return
+    def _tray_image(self):
+        from PIL import Image, ImageDraw
         img = None
         for base in (getattr(sys, "_MEIPASS", ""), os.path.dirname(os.path.abspath(__file__))):
             p = os.path.join(base, "icon.png")
@@ -3050,17 +3065,21 @@ class TittleDesktopApp:
         if img is None:
             img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
             ImageDraw.Draw(img).rectangle((8, 8, 56, 56), fill=(56, 189, 248, 255))
+        if sys.platform == "darwin":            # the menu bar wants a small icon
+            img = img.convert("RGBA").resize((44, 44))
+        return img
+
+    def _setup_tray(self):
+        """System tray icon (Windows) / menu bar icon (Mac): the same menu on both."""
+        if sys.platform not in ("win32", "darwin"):
+            return
+        try:
+            import pystray
+        except Exception:
+            return
+        img = self._tray_image()
         post = lambda fn: (lambda icon=None, item=None: self.events.put(("call", fn)))
         Item, Menu = pystray.MenuItem, pystray.Menu
-
-        def preset_items(group):
-            return [Item(title, post(lambda t=title, g=gen: self.play_generator(t, g)))
-                    for grp, title, gen in self.preset_registry if grp == group]
-
-        def stock_items(groups):
-            items = [Item(f"{a.name}" if len(groups) == 1 else f"{g} · {a.name}", post(lambda a=a: self.play_stock(a)))
-                     for g, a in self.stock if g in groups]
-            return items or [Item("(none)", None, enabled=False)]
 
         def bright_action(v):          # pystray actions take exactly (icon, item)
             def act(icon=None, item=None):
@@ -3068,32 +3087,59 @@ class TittleDesktopApp:
                 self.events.put(("call", lambda: self.set_brightness(v)))
             return act
 
+        def group_menu(entries_fn, order):
+            def build():
+                entries = entries_fn()
+                groups = [g for g in order if any(e.group == g for e in entries)]
+                for e in entries:
+                    if e.group not in groups:
+                        groups.append(e.group)
+                items = []
+                for g in groups:
+                    sub = [Item(e.name, post(lambda e=e: self.play_entry(e))) for e in entries if e.group == g]
+                    items.append(Item(g, Menu(*sub)))
+                return items or [Item("(none)", None, enabled=False)]
+            return Menu(build)
+
         def saved_items():
             items = [Item(p["name"], post(lambda p=p: self.play_saved(p))) for p in self._saved_presets()]
             return items or [Item("(none saved yet)", None, enabled=False)]
+
+        def shuffle_toggle(icon=None, item=None):
+            def ui():
+                self.shuffle_on.set(not self.shuffle_on.get())
+                self._shuffle_changed()
+            self.events.put(("call", ui))
 
         menu = Menu(
             Item("Show Tittle Light", post(self.show_window), default=True),
             Menu.SEPARATOR,
             Item("On", post(self.turn_on)),
-            Item("Off", post(lambda: self._bg(self.client.turn_off))),
+            Item("Off", post(self.on_click_off)),
             Item("Brightness", Menu(*[
                 Item(f"{pct}%", bright_action(val), radio=True,
                      checked=lambda item, v=val: abs(self.cur_intensity - v) <= 12)
                 for pct, val in ((100, 255), (75, 191), (50, 128), (25, 64), (10, 26))])),
             Menu.SEPARATOR,
-            Item("Stock moods", Menu(lambda: stock_items(("Mood", "Soothe", "Game")))),
-            Item("🧪 Experimental", Menu(lambda: stock_items((EXPERIMENTAL_GROUP,)))),
-            Item("Look-alike moods", Menu(lambda: preset_items("look"))),
-            Item("3D presets", Menu(lambda: preset_items("3d"))),
-            Item("⭐ Saved presets", Menu(saved_items)),
+            Item("⭐ Stock presets", group_menu(self._stock_entries, STOCK_GROUP_ORDER)),
+            Item("🎨 Custom presets", group_menu(self._custom_entries, self.CUSTOM_GROUPS)),
+            Item("Saved presets", Menu(saved_items)),
+            Item("🔀 Shuffle", shuffle_toggle,
+                 checked=lambda item: bool(getattr(self, "shuffle_on", None) and self.shuffle_on.get())),
+            Item("⏭ Next shuffle preset", post(lambda: self._shuffle_fire(manual=True))),
             Menu.SEPARATOR,
             Item("Quit", post(self.quit_app)))
         try:
             self.tray = pystray.Icon("TittleLight", img, "Tittle Light", menu)
             self.tray.run_detached()
-        except Exception:
+        except Exception as e:                 # noqa: BLE001
             self.tray = None
+            self.client.log(f"[i] No {'menu bar' if sys.platform == 'darwin' else 'tray'} icon: {e}")
+        if sys.platform == "darwin":
+            try:                                  # clicking the Dock icon brings the window back
+                self.root.createcommand("tk::mac::ReopenApplication", self.show_window)
+            except Exception:
+                pass
 
     def _motion_controls(self, parent):
         """Smoothness + speed row shared by the preset tabs (saved in the config file)."""
@@ -3186,23 +3232,14 @@ class TittleDesktopApp:
         self.notebook.add(self.tab_lamp, text="💡 Lamp")
         self._init_lamp_tab()
 
-        # Tab 2: Official Presets
-        self.tab_stock = tk.Frame(self.notebook, bg="#0f172a", padx=15, pady=15)
+        # The two preset views
+        self.tab_stock = tk.Frame(self.notebook, bg="#0f172a", padx=15, pady=12)
         self.notebook.add(self.tab_stock, text="⭐ Stock Presets")
         self._init_stock_tab()
 
-        self.tab_exp = tk.Frame(self.notebook, bg="#0f172a", padx=15, pady=15)
-        self.notebook.add(self.tab_exp, text="🧪 Experimental")
-        self._init_experimental_tab()
-
-        self.tab_presets = tk.Frame(self.notebook, bg="#0f172a", padx=15, pady=15)
-        self.notebook.add(self.tab_presets, text="🎨 Look-alikes")
-        self._init_official_presets_tab()
-
-        # Tab 3: Novel 3D & Fairies
-        self.tab_novel = tk.Frame(self.notebook, bg="#0f172a", padx=15, pady=15)
-        self.notebook.add(self.tab_novel, text="✨ 3D Presets")
-        self._init_novel_presets_tab()
+        self.tab_custom = tk.Frame(self.notebook, bg="#0f172a", padx=15, pady=12)
+        self.notebook.add(self.tab_custom, text="🎨 Custom Presets")
+        self._init_custom_tab()
 
         # Tab 4: 3D Clock
         self.tab_clock = tk.Frame(self.notebook, bg="#0f172a", padx=15, pady=15)
@@ -3221,7 +3258,7 @@ class TittleDesktopApp:
 
         # Tab 7: Picture -> light mode (Tittle Image Studio built in)
         self.tab_pic = tk.Frame(self.notebook, bg="#0f172a", padx=15, pady=15)
-        self.notebook.add(self.tab_pic, text="🖼 Preset Generator")
+        self.notebook.add(self.tab_pic, text="🧮 Preset Generator")
         self._init_picture_tab()
 
         # Tab 8: Recover the official animations
@@ -3250,7 +3287,7 @@ class TittleDesktopApp:
         tk.Label(footer, text="Tittle Light 8x8x8 Desktop Controller • Zero Cloud • Local Wi-Fi TCP:9999 / UDP:10000",
                  font=("Segoe UI", 8), fg="#64748b", bg="#090d16").pack(side=tk.LEFT)
         if getattr(self, "tray", None):
-            tk.Checkbutton(footer, text="Close to tray", variable=self.tray_var, font=("Segoe UI", 8), fg="#64748b",
+            tk.Checkbutton(footer, text="Close to menu bar" if sys.platform == "darwin" else "Close to tray", variable=self.tray_var, font=("Segoe UI", 8), fg="#64748b",
                            bg="#090d16", selectcolor="#090d16", activebackground="#090d16",
                            command=lambda: update_config(self.client.config_file, close_to_tray=bool(self.tray_var.get()))
                            ).pack(side=tk.LEFT, padx=12)
@@ -3305,7 +3342,8 @@ class TittleDesktopApp:
     # --------------------------------------------------------------------------
     def _init_lamp_tab(self):
         lbl = tk.Label(self.tab_lamp, text="Select Color and Brightness for the Cube Matrix", font=("Segoe UI", 11, "bold"), fg="#f8fafc", bg="#0f172a")
-        lbl.pack(anchor=tk.W, pady=(0, 10))
+        lbl.pack(anchor=tk.W, pady=(0, 6))
+        self._init_gradient_card(self.tab_lamp)
 
         content = tk.Frame(self.tab_lamp, bg="#0f172a")
         content.pack(fill=tk.BOTH, expand=True)
@@ -3313,12 +3351,12 @@ class TittleDesktopApp:
         left = tk.Frame(content, bg="#1e293b", padx=15, pady=15, bd=1, relief=tk.FLAT)
         left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 10))
 
-        self.color_box = tk.Label(left, text="", bg=f"#{self.cur_r:02x}{self.cur_g:02x}{self.cur_b:02x}", height=4, relief=tk.GROOVE)
-        self.color_box.pack(fill=tk.X, pady=(0, 12))
+        self.color_box = tk.Label(left, text="", bg=f"#{self.cur_r:02x}{self.cur_g:02x}{self.cur_b:02x}", height=2, relief=tk.GROOVE)
+        self.color_box.pack(fill=tk.X, pady=(0, 8))
 
         btn_pick = tk.Button(left, text="🎨 Open Color Picker", font=("Segoe UI", 10, "bold"), bg="#3b82f6", fg="white",
                              bd=0, pady=6, cursor="hand2", command=self.on_pick_color)
-        btn_pick.pack(fill=tk.X, pady=(0, 15))
+        btn_pick.pack(fill=tk.X, pady=(0, 8))
 
         tk.Label(left, text="Quick Color Swatches:", font=("Segoe UI", 9, "bold"), fg="#cbd5e1", bg="#1e293b").pack(anchor=tk.W, pady=(0, 6))
         palette_frame = tk.Frame(left, bg="#1e293b")
@@ -3369,6 +3407,234 @@ class TittleDesktopApp:
         btn_apply = tk.Button(right, text="⚡ Send Color to Cube", bg="#10b981", fg="white", font=("Segoe UI", 10, "bold"),
                               bd=0, pady=8, cursor="hand2", command=self.send_cur_lamp)
         btn_apply.pack(fill=tk.X)
+
+    # ---- Lamp gradients: colour stops spread through the cube in one direction ----
+    GRADIENT_PRESETS = [
+        ("Sunset", [(0.0, (255, 70, 0)), (0.5, (255, 20, 90)), (1.0, (60, 0, 160))]),
+        ("Ocean", [(0.0, (0, 20, 110)), (0.6, (0, 140, 200)), (1.0, (120, 255, 230))]),
+        ("Aurora", [(0.0, (0, 255, 90)), (0.5, (0, 120, 255)), (1.0, (180, 0, 255))]),
+        ("Fire", [(0.0, (255, 0, 0)), (0.6, (255, 90, 0)), (1.0, (255, 220, 60))]),
+        ("Candy", [(0.0, (255, 60, 160)), (1.0, (60, 200, 255))]),
+        ("Forest", [(0.0, (20, 90, 10)), (0.6, (60, 200, 40)), (1.0, (200, 255, 120))]),
+        ("Twilight", [(0.0, (255, 140, 60)), (0.4, (180, 40, 140)), (1.0, (20, 20, 120))]),
+        ("Ice", [(0.0, (255, 255, 255)), (1.0, (0, 80, 255))]),
+        ("Warm Glow", [(0.0, (255, 110, 20)), (1.0, (255, 215, 160))]),
+        ("Rainbow", [(i / 6, tuple(int(c * 255) for c in colorsys.hsv_to_rgb(i / 7, 1, 1))) for i in range(7)]),
+    ]
+    GRADIENT_DIRS = [("Bottom → top", "up"), ("Left → right", "across"), ("Front → back", "depth"),
+                     ("Centre → outside", "out"), ("Corner to corner", "diagonal"), ("Round the middle", "around")]
+
+    @staticmethod
+    def gradient_color(stops, p):
+        stops = sorted(stops, key=lambda s: s[0])
+        if p <= stops[0][0]:
+            return stops[0][1]
+        for (p0, c0), (p1, c1) in zip(stops, stops[1:]):
+            if p <= p1:
+                k = 0.0 if p1 == p0 else (p - p0) / (p1 - p0)
+                return tuple(int(round(a + (b - a) * k)) for a, b in zip(c0, c1))
+        return stops[-1][1]
+
+    @classmethod
+    def gradient_frame(cls, stops, direction):
+        """One frame (app order) with the gradient laid through the cube."""
+        frame = bytearray(FRAME_BYTES)
+        for x in range(8):
+            for y in range(8):
+                for z in range(8):
+                    if direction == "across":
+                        p = x / 7
+                    elif direction == "depth":
+                        p = y / 7
+                    elif direction == "out":
+                        p = math.sqrt((x - 3.5) ** 2 + (y - 3.5) ** 2 + (z - 3.5) ** 2) / 6.06
+                    elif direction == "diagonal":
+                        p = (x + y + z) / 21
+                    elif direction == "around":
+                        p = (math.atan2(y - 3.5, x - 3.5) / (2 * math.pi)) % 1.0
+                    else:
+                        p = z / 7
+                    i = voxel_index(x, y, z) * 3
+                    frame[i:i + 3] = bytes(cls.gradient_color(stops, p))
+        return frame
+
+    def _init_gradient_card(self, parent):
+        cfg = read_config(self.client.config_file)
+        saved = cfg.get("lamp_gradient", {})
+        self.grad_stops = [(float(p), tuple(int(v) for v in c)) for p, c in saved.get("stops", [])] \
+            or list(self.GRADIENT_PRESETS[0][1])
+        card = tk.Frame(parent, bg="#1e293b", padx=15, pady=10)
+        card.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+        view = tk.Frame(card, bg="#1e293b")
+        view.pack(side=tk.RIGHT, padx=(10, 0))
+        self._make_cube_view(view, 210, 190).pack()
+        left = tk.Frame(card, bg="#1e293b")
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        tk.Label(left, text="🌈 Colour gradient", font=("Segoe UI", 10, "bold"), fg="#38bdf8", bg="#1e293b").pack(anchor=tk.W)
+        r = tk.Frame(left, bg="#1e293b"); r.pack(anchor=tk.W, pady=(4, 4))
+        tk.Label(r, text="Preset", font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b").pack(side=tk.LEFT)
+        self.grad_preset = tk.StringVar(value=saved.get("preset", self.GRADIENT_PRESETS[0][0]))
+        self.grad_preset_dd = self._dropdown(r, self.grad_preset, self._gradient_names(), self._on_grad_preset, width=14)
+        self.grad_preset_dd.pack(side=tk.LEFT, padx=4)
+        tk.Label(r, text="Direction", font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b").pack(side=tk.LEFT, padx=(8, 0))
+        self.grad_dir = tk.StringVar(value=next((t for t, d in self.GRADIENT_DIRS if d == saved.get("dir")),
+                                                self.GRADIENT_DIRS[0][0]))
+        self._dropdown(r, self.grad_dir, [t for t, _d in self.GRADIENT_DIRS], lambda _v: self._grad_changed(),
+                       width=15).pack(side=tk.LEFT, padx=4)
+        sc = self.ui_scale
+        self.grad_W, self.grad_H = int(440 * sc), int(30 * sc)
+        self.grad_canvas = tk.Canvas(left, width=self.grad_W + 16, height=self.grad_H + int(20 * sc), bg="#1e293b",
+                                     highlightthickness=0, cursor="hand2")
+        self.grad_canvas.pack(anchor=tk.W, pady=(2, 0))
+        self.grad_canvas.bind("<ButtonPress-1>", self._grad_press)
+        self.grad_canvas.bind("<B1-Motion>", self._grad_drag)
+        self.grad_canvas.bind("<ButtonRelease-1>", self._grad_release)
+        for b in ("<Button-3>", "<Button-2>"):
+            self.grad_canvas.bind(b, self._grad_remove)
+        tk.Label(left, text="Click a marker to change its colour, drag it to move it, click the bar to add a colour, "
+                            "right-click a marker to remove it.", font=("Segoe UI", 8), fg="#94a3b8",
+                 bg="#1e293b").pack(anchor=tk.W)
+        r = tk.Frame(left, bg="#1e293b"); r.pack(anchor=tk.W, pady=(6, 0))
+        tk.Button(r, text="⚡ Send gradient to cube", bg="#10b981", fg="white", font=("Segoe UI", 9, "bold"), bd=0,
+                  padx=10, pady=4, cursor="hand2", command=self.send_gradient).pack(side=tk.LEFT)
+        tk.Button(r, text="💾 Save as my gradient…", bg="#334155", fg="white", font=("Segoe UI", 9, "bold"), bd=0,
+                  padx=10, pady=4, cursor="hand2", command=self._grad_save).pack(side=tk.LEFT, padx=6)
+        tk.Button(r, text="🗑", bg="#334155", fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=8, pady=4,
+                  cursor="hand2", command=self._grad_delete).pack(side=tk.LEFT)
+        self._grad_draw()
+
+    def _gradient_names(self):
+        mine = [g.get("name") for g in read_config(self.client.config_file).get("my_gradients", []) if g.get("name")]
+        return [n for n, _s in self.GRADIENT_PRESETS] + [f"★ {n}" for n in mine]
+
+    def _gradient_stops(self, name):
+        for n, stops in self.GRADIENT_PRESETS:
+            if n == name:
+                return list(stops)
+        for g in read_config(self.client.config_file).get("my_gradients", []):
+            if f"★ {g.get('name')}" == name:
+                return [(float(p), tuple(int(v) for v in c)) for p, c in g.get("stops", [])]
+        return None
+
+    def _on_grad_preset(self, name):
+        stops = self._gradient_stops(name)
+        if stops:
+            self.grad_stops = stops
+            self._grad_changed()
+
+    def _grad_x(self, p):
+        return 8 + p * self.grad_W
+
+    def _grad_draw(self):
+        c = self.grad_canvas
+        c.delete("all")
+        steps = 110
+        for i in range(steps):
+            p0 = i / steps
+            col = self.gradient_color(self.grad_stops, p0 + 0.5 / steps)
+            c.create_rectangle(self._grad_x(p0), 2, self._grad_x((i + 1) / steps) + 1, 2 + self.grad_H,
+                               fill="#%02x%02x%02x" % col, outline="")
+        c.create_rectangle(8, 2, 8 + self.grad_W, 2 + self.grad_H, outline="#475569")
+        y = 4 + self.grad_H
+        for i, (p, col) in enumerate(self.grad_stops):
+            x = self._grad_x(p)
+            c.create_polygon(x, y, x - 7, y + 13, x + 7, y + 13, fill="#%02x%02x%02x" % col, outline="#f8fafc",
+                             tags=(f"stop{i}",))
+
+    def _grad_hit(self, x):
+        best = None
+        for i, (p, _c) in enumerate(self.grad_stops):
+            d = abs(self._grad_x(p) - x)
+            if d <= 9 and (best is None or d < best[1]):
+                best = (i, d)
+        return best[0] if best else None
+
+    def _grad_press(self, e):
+        i = self._grad_hit(e.x)
+        self._grad_drag_state = {"i": i, "x": e.x, "moved": False}
+
+    def _grad_drag(self, e):
+        st = getattr(self, "_grad_drag_state", None)
+        if not st or st["i"] is None:
+            return
+        if abs(e.x - st["x"]) > 3:
+            st["moved"] = True
+        p = max(0.0, min(1.0, (e.x - 8) / self.grad_W))
+        self.grad_stops[st["i"]] = (round(p, 3), self.grad_stops[st["i"]][1])
+        self._grad_draw()
+
+    def _grad_release(self, e):
+        st = getattr(self, "_grad_drag_state", None)
+        self._grad_drag_state = None
+        if not st:
+            return
+        if st["i"] is not None and st["moved"]:
+            self._grad_changed(custom=True)
+            return
+        if st["i"] is None:                     # a click on the bar adds a stop there
+            if e.y > 4 + self.grad_H:
+                return
+            p = round(max(0.0, min(1.0, (e.x - 8) / self.grad_W)), 3)
+            self.grad_stops.append((p, self.gradient_color(self.grad_stops, p)))
+            i = len(self.grad_stops) - 1
+        else:
+            i = st["i"]
+        col = colorchooser.askcolor(color="#%02x%02x%02x" % self.grad_stops[i][1], title="Gradient colour")
+        if col and col[0]:
+            self.grad_stops[i] = (self.grad_stops[i][0], tuple(int(v) for v in col[0]))
+        self._grad_changed(custom=True)
+
+    def _grad_remove(self, e):
+        i = self._grad_hit(e.x)
+        if i is not None and len(self.grad_stops) > 2:
+            del self.grad_stops[i]
+            self._grad_changed(custom=True)
+
+    def _grad_dir_key(self):
+        return dict(self.GRADIENT_DIRS).get(self.grad_dir.get(), "up")
+
+    def _grad_anim(self):
+        return Animation(f"Gradient {self.grad_preset.get()}",
+                         [self.gradient_frame(self.grad_stops, self._grad_dir_key())], 1000, self.cur_intensity)
+
+    def _grad_changed(self, custom=False):
+        self.grad_stops.sort(key=lambda s: s[0])
+        self._grad_draw()
+        update_config(self.client.config_file, lamp_gradient={
+            "preset": self.grad_preset.get(), "dir": self._grad_dir_key(),
+            "stops": [[p, list(c)] for p, c in self.grad_stops]})
+        self.set_current(self._grad_anim())
+
+    def send_gradient(self):
+        a = self._grad_anim()
+        self.set_current(a)
+        self.client.upload_frames(a.name, a.frames, a.interval_ms, self.cur_intensity, None, OPCODE_PAINT)
+
+    def _grad_save(self):
+        from tkinter import simpledialog
+        name = simpledialog.askstring("Save gradient", "Name for this gradient:", parent=self.root)
+        if not name:
+            return
+        name = name.strip()[:30]
+        cfg = read_config(self.client.config_file)
+        mine = [g for g in cfg.get("my_gradients", []) if g.get("name") != name]
+        mine.append({"name": name, "stops": [[p, list(c)] for p, c in self.grad_stops]})
+        update_config(self.client.config_file, my_gradients=mine)
+        self.grad_preset_dd.configure(values=self._gradient_names())
+        self.grad_preset.set(f"★ {name}")
+        self._grad_changed()
+
+    def _grad_delete(self):
+        name = self.grad_preset.get()
+        if not name.startswith("★ "):
+            messagebox.showinfo("Delete gradient", "Only your own (★) gradients can be deleted.")
+            return
+        cfg = read_config(self.client.config_file)
+        update_config(self.client.config_file,
+                      my_gradients=[g for g in cfg.get("my_gradients", []) if f"★ {g.get('name')}" != name])
+        self.grad_preset_dd.configure(values=self._gradient_names())
+        self.grad_preset.set(self.GRADIENT_PRESETS[0][0])
+        self._on_grad_preset(self.GRADIENT_PRESETS[0][0])
 
     def on_pick_color(self):
         color = colorchooser.askcolor(color=f"#{self.cur_r:02x}{self.cur_g:02x}{self.cur_b:02x}", title="Choose Lamp Color")
@@ -3478,63 +3744,324 @@ class TittleDesktopApp:
     # --------------------------------------------------------------------------
     # TAB: STOCK PRESETS (all 138 originals, bundled, plus our native programs)
     # --------------------------------------------------------------------------
-    def _init_stock_tab(self):
-        tk.Label(self.tab_stock, text="The original Tittle presets", font=("Segoe UI", 11, "bold"), fg="#f8fafc",
-                 bg="#0f172a").pack(anchor=tk.W)
-        tk.Label(self.tab_stock, wraplength=980, justify=tk.LEFT, font=("Segoe UI", 9), fg="#94a3b8", bg="#0f172a",
-                 text="All 138 presets from the Tittle cloud are built in. Most are small programs that run on the cube "
-                      "itself, so the preview here is a simulation (the speed is approximate). Click to preview, "
-                      "double-click or Play to send. New programs made the same way are on the 🧪 Experimental tab.").pack(
-            anchor=tk.W, pady=(2, 8))
-        body = tk.Frame(self.tab_stock, bg="#0f172a")
+    # --------------------------------------------------------------------------
+    # PRESET VIEWS: ⭐ Stock Presets and 🎨 Custom Presets share one browser (groups, list, description, preview)
+    # --------------------------------------------------------------------------
+    LOOKALIKES = [
+        ("🔥 Fireplace", "fire", 90, "Flickering flames rising from the base"),
+        ("🌊 Wave", "wave", 110, "A rolling swell moving across the cube"),
+        ("🌧️ Rain", "rain", 85, "Gentle blue raindrops falling and splashing on the floor"),
+        ("❄️ Snow", "snow", 130, "White snowflakes drifting down on a gentle breeze"),
+        ("✨ Sparkle", "sparkle", 100, "Random twinkling points all through the cube"),
+        ("🌌 Fireworks", "fireworks", 90, "A rocket launches from the floor and bursts into a coloured shell"),
+        ("🌀 Vortex", "vortex", 90, "A swirling plasma funnel"),
+        ("🌅 Sunset", "sunset", 90, "A warm sun sinking and rising in an orange sky"),
+        ("🌟 Constellation", "constellation", 90, "Twinkling stars joined by glowing lines"),
+        ("🔮 Snow Globe", "snow_globe", 90, "Snow swirling round and settling on the floor"),
+        ("🎊 Confetti", "confetti", 90, "Bright confetti in every colour tumbling down"),
+    ]
+    GENERATED_3D = [
+        ("🌀 4D Tesseract", "tesseract", 85, "A 4D hypercube turning inside out", 16),
+        ("🧚 Fairies", "fairies", 80, "Eight glowing dots drifting with short trails", 16),
+        ("🪼 Deep Abyss Jellyfish", "jellyfish", 95, "A glowing dome pulsing upward, trailing tentacles", 16),
+        ("🧬 DNA Double Helix", "dna", 80, "Spinning magenta and cyan strands with golden base pairs", 16),
+        ("🌧️ True 3D Matrix Rain", "matrix_rain", 80, "Green falling code cascading through every layer", 16),
+        ("🌊 Acoustic Ripple", "acoustic", 90, "Round sound shockwaves spreading from the centre", 16),
+        ("🌌 Aurora", "aurora", 90, "Green-to-violet northern-light curtains rippling overhead", 24),
+        ("🫧 Lava Lamp", "lava_lamp", 100, "Warm blobs rising, merging and sinking in purple glass", 32),
+        ("🌀 Spiral Galaxy", "galaxy", 90, "A two-armed galaxy turning round a glowing core", 24),
+        ("❤️ Heartbeat", "heartbeat", 60, "A 3D heart that beats twice, then rests", 24),
+        ("🚀 Warp Speed", "warp_speed", 70, "A starfield streaking towards you", 16),
+        ("🎨 Plasma", "plasma", 90, "Soft rainbow plasma flowing through the whole cube", 32),
+        ("🏀 Bouncing Balls", "bouncing_balls", 70, "Three balls bouncing off the floor with trails", 32),
+        ("🌈 Rainbow Spin", "rainbow_spin", 80, "A rainbow wheel spinning round the cube", 24),
+    ]
+    CUSTOM_GROUPS = ("🧪 On-cube (Experimental)", "🧮 My formulas", "✨ 3D animations", "🎨 Look-alikes")
+
+    class PresetEntry:
+        """One row in a preset view. kind: stock (an Animation, incl. our on-cube programs), gen (an app-drawn
+        animation), formula (a Preset Generator formula, run by the formula player on the cube)."""
+        def __init__(self, key, name, group, description, kind, anim=None, gen=None, formula=None):
+            self.key, self.name, self.group, self.description = key, name, group, description
+            self.kind, self.anim, self.gen, self.formula = kind, anim, gen, formula
+
+    def _stock_entries(self):
+        return [self.PresetEntry(f"stock:{a.anim_id}", a.name, g, a.description, "stock", anim=a)
+                for g, a in self.stock if g != EXPERIMENTAL_GROUP]
+
+    def _custom_entries(self):
+        out = []
+        g_exp, g_form, g_3d, g_look = self.CUSTOM_GROUPS
+        for g, a in self.stock:
+            if g == EXPERIMENTAL_GROUP:
+                out.append(self.PresetEntry(f"stock:{a.anim_id}", a.name, g_exp, a.description, "stock", anim=a))
+        for f in read_config(self.client.config_file).get("formulas", []):
+            if isinstance(f, dict) and f.get("text"):
+                out.append(self.PresetEntry(f"formula:{f.get('name')}", f.get("name") or "Formula", g_form,
+                                            f.get("description", ""), "formula", formula=f))
+        for title, fn, itv, desc, nf in self.GENERATED_3D:
+            out.append(self.PresetEntry(f"gen:{title}", title, g_3d, desc, "gen",
+                                        gen=(getattr(All3DGenerators, fn), itv, nf)))
+        for title, fn, itv, desc in self.LOOKALIKES:
+            out.append(self.PresetEntry(f"gen:{title}", title, g_look,
+                                        desc + ". A look-alike drawn by this app, not the original.", "gen",
+                                        gen=(getattr(All3DGenerators, fn), itv, None)))
+        return out
+
+    def _all_entries(self):
+        return self._stock_entries() + self._custom_entries()
+
+    def _shuffle_excluded(self):
+        return set(read_config(self.client.config_file).get("shuffle_exclude", []))
+
+    def _formula_anim(self, f, frames=25):
+        """A Preset Generator formula as an on-cube program (Animation) with a first bit of preview."""
+        import tittle_formula as F
+        mode, code = F.parse(f["text"])
+        player = self._formula_player()
+        a = Animation(f.get("name") or "Formula", [bytearray(FRAME_BYTES)], 5000, self.cur_intensity, OPCODE_MOOD,
+                      anim_id=F.anim_id_for(mode, code), version=1, raw_interval=244,
+                      raw_binary=F.pack(player, mode, code))
+        a.description = f.get("description", "")
+        a.group = "Formula"
+        a.preview_ms = F.FRAME_MS
+        a.preview_frames = F.render(mode, code, frames)
+        a._formula = (mode, code)
+        return a
+
+    def _formula_player(self):
+        if getattr(self, "_player_blob", None) is None:
+            p = data_path("stock", "formula_player.bin")
+            if not p:
+                raise RuntimeError("stock/formula_player.bin is missing")
+            with open(p, "rb") as fh:
+                self._player_blob = fh.read()
+        return self._player_blob
+
+    def _extend_formula_preview(self, a, seconds=10):
+        """Work out a longer preview in the background (the first second is ready straight away)."""
+        import tittle_formula as F
+        mode, code = a._formula
+        def run():
+            more = F.render(mode, code, int(seconds * 1000 / F.FRAME_MS))
+            a.preview_frames = more
+        threading.Thread(target=run, daemon=True).start()
+
+    def _entry_anim(self, e):
+        """The Animation to preview / send for an entry."""
+        if e.kind == "stock":
+            return e.anim
+        if e.kind == "formula":
+            a = self._formula_anim(e.formula)
+            self._extend_formula_preview(a)
+            return a
+        fn, itv, nf = e.gen
+        return self._render_generator(e.name, fn, itv, nf)
+
+    def preview_entry(self, e):
+        try:
+            self.set_current(self._entry_anim(e))
+        except Exception as ex:                       # noqa: BLE001
+            self.client.log(f"[!] Can't preview '{e.name}': {ex}")
+
+    def play_entry(self, e):
+        try:
+            a = self._entry_anim(e)
+        except Exception as ex:                       # noqa: BLE001
+            self.client.log(f"[!] Can't play '{e.name}': {ex}")
+            return
+        if e.kind == "gen":
+            self.set_current(a)
+            self.client.upload_frames(a.name, a.frames, a.interval_ms, a.intensity, None, a.opcode)
+        else:
+            self.play_stock(a)
+
+    def _init_preset_view(self, tab, title, subtitle, entries_fn, groups_order, custom=False):
+        """A preset view: groups on the left, presets in the middle, the preview on the right; description,
+        Play, Save and 'leave out of shuffle' underneath. Both views work the same way."""
+        tk.Label(tab, text=title, font=("Segoe UI", 11, "bold"), fg="#f8fafc", bg="#0f172a").pack(anchor=tk.W)
+        tk.Label(tab, wraplength=980, justify=tk.LEFT, font=("Segoe UI", 9), fg="#94a3b8", bg="#0f172a",
+                 text=subtitle).pack(anchor=tk.W, pady=(2, 6))
+        if custom:
+            self._motion_controls(tab)
+        body = tk.Frame(tab, bg="#0f172a")
         body.pack(fill=tk.BOTH, expand=True)
         self._preview_panel(body, "Click a preset to preview it. Double-click or Play sends it to the cube.").pack(
             side=tk.RIGHT, fill=tk.Y, padx=(8, 0))
         left = tk.Frame(body, bg="#1e293b", padx=10, pady=10)
         left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        if not self.stock:
-            tk.Label(left, text="The built-in presets are missing (stock/ folder next to the app).", fg="#f59e0b",
-                     bg="#1e293b", font=("Segoe UI", 10)).pack(anchor=tk.W)
-            return
-        groups = []
-        for g, _a in self.stock:
-            if g not in groups and g != EXPERIMENTAL_GROUP:
-                groups.append(g)
         lists = tk.Frame(left, bg="#1e293b")
         lists.pack(fill=tk.BOTH, expand=True)
-        self.stock_groups = tk.Listbox(lists, width=22, bg="#020617", fg="#38bdf8", font=("Segoe UI", 10), bd=0,
-                                       selectbackground="#2563eb", activestyle="none", exportselection=False)
-        self.stock_groups.pack(side=tk.LEFT, fill=tk.Y)
-        for g in groups:
-            n = sum(1 for gg, _a in self.stock if gg == g)
-            self.stock_groups.insert(tk.END, f"{g} ({n})")
+        glist = tk.Listbox(lists, width=24, bg="#020617", fg="#38bdf8", font=("Segoe UI", 10), bd=0,
+                           selectbackground="#2563eb", activestyle="none", exportselection=False)
+        glist.pack(side=tk.LEFT, fill=tk.Y)
         f = tk.Frame(lists, bg="#020617")
         f.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0))
-        self.stock_list = tk.Listbox(f, bg="#020617", fg="#e2e8f0", font=("Segoe UI", 10), bd=0,
-                                     selectbackground="#2563eb", activestyle="none", exportselection=False)
-        sb = tk.Scrollbar(f, orient=tk.VERTICAL, command=self.stock_list.yview)
-        self.stock_list.configure(yscrollcommand=sb.set)
+        plist = tk.Listbox(f, bg="#020617", fg="#e2e8f0", font=("Segoe UI", 10), bd=0,
+                           selectbackground="#2563eb", activestyle="none", exportselection=False)
+        sb = tk.Scrollbar(f, orient=tk.VERTICAL, command=plist.yview)
+        plist.configure(yscrollcommand=sb.set)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
-        self.stock_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.stock_info = tk.Label(left, text="", font=("Segoe UI", 9), fg="#94a3b8", bg="#1e293b", wraplength=520,
-                                   justify=tk.LEFT)
-        self.stock_info.pack(anchor=tk.W, pady=(8, 0))
+        plist.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        info = tk.Label(left, text="", font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b", wraplength=540,
+                        justify=tk.LEFT, anchor="w", height=3)
+        info.pack(fill=tk.X, pady=(8, 0))
         row = tk.Frame(left, bg="#1e293b")
-        row.pack(anchor=tk.W, pady=(6, 0))
-        tk.Button(row, text="▶ Play", bg="#10b981", fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=10, pady=4,
-                  cursor="hand2", command=self.on_play_stock).pack(side=tk.LEFT)
-        tk.Button(row, text="⭐ Add to Saved presets", bg="#a855f7", fg="white", font=("Segoe UI", 9, "bold"), bd=0,
-                  padx=10, pady=4, cursor="hand2", command=self.on_save_stock).pack(side=tk.LEFT, padx=6)
-        self._stock_groups = groups
-        self._stock_shown = []
+        row.pack(anchor=tk.W, pady=(4, 0))
+        view = {"glist": glist, "plist": plist, "info": info, "groups": [], "shown": [], "entries_fn": entries_fn,
+                "order": groups_order}
 
-        wcard = tk.Frame(left, bg="#0f172a", padx=10, pady=8)
-        wcard.pack(fill=tk.X, pady=(10, 0))
-        tk.Label(wcard, text="🌦 Weather mode", font=("Segoe UI", 10, "bold"), fg="#38bdf8", bg="#0f172a").pack(anchor=tk.W)
-        wr = tk.Frame(wcard, bg="#0f172a"); wr.pack(anchor=tk.W, pady=(4, 0))
-        tk.Label(wr, text="Town:", font=("Segoe UI", 9), fg="#cbd5e1", bg="#0f172a").pack(side=tk.LEFT)
+        def selected():
+            sel = plist.curselection()
+            return view["shown"][sel[0]] if sel and sel[0] < len(view["shown"]) else None
+
+        def on_select(_e=None):
+            e = selected()
+            if not e:
+                return
+            self.preview_entry(e)
+            self._show_entry_info(view, e)
+
+        def on_play(_e=None):
+            e = selected()
+            if e:
+                self.play_entry(e)
+
+        def on_save():
+            e = selected()
+            if not e:
+                return
+            if e.kind == "stock":
+                self._save_stock_preset(e.anim)
+            elif e.kind == "formula":
+                a = self._formula_anim(e.formula, frames=1)
+                self._save_stock_preset(a)
+            else:
+                messagebox.showinfo("Saved presets", "Saved presets are ones the cube keeps by number. App-drawn "
+                                                     "animations can't be saved that way: just play them from here.")
+
+        def on_exclude():
+            e = selected()
+            if not e:
+                return
+            ex = self._shuffle_excluded()
+            if e.key in ex:
+                ex.discard(e.key)
+            else:
+                ex.add(e.key)
+            update_config(self.client.config_file, shuffle_exclude=sorted(ex))
+            self._refresh_preset_views(keep=True)
+            self._show_entry_info(view, e)
+
+        def btn(text, cmd, bg):
+            b = tk.Button(row, text=text, bg=bg, fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=10, pady=4,
+                          cursor="hand2", command=cmd)
+            b.pack(side=tk.LEFT, padx=(0, 6))
+            return b
+        btn("▶ Play", on_play, "#10b981")
+        btn("⭐ Add to Saved presets", on_save, "#a855f7")
+        view["ex_btn"] = btn("🚫 Leave out of shuffle", on_exclude, "#475569")
+        if custom:
+            def on_delete():
+                e = selected()
+                if not e or e.kind != "formula":
+                    messagebox.showinfo("Delete", "Only your own formulas (🧮 My formulas) can be deleted.")
+                    return
+                if not messagebox.askyesno("Delete formula", f"Delete '{e.name}' from My formulas?"):
+                    return
+                cfg = read_config(self.client.config_file)
+                update_config(self.client.config_file,
+                              formulas=[f for f in cfg.get("formulas", []) if f.get("name") != e.name])
+                self._refresh_preset_views(keep=True)
+            view["del_btn"] = btn("🗑 Delete", on_delete, "#7f1d1d")
+
+        def show_group(_e=None):
+            sel = glist.curselection()
+            if not view["groups"]:
+                return
+            g = view["groups"][sel[0] if sel else 0]
+            ex = self._shuffle_excluded()
+            view["shown"] = [e for e in view["all"] if e.group == g]
+            plist.delete(0, tk.END)
+            for e in view["shown"]:
+                plist.insert(tk.END, ("🚫 " if e.key in ex else "") + e.name)
+            if not view["shown"]:
+                plist.insert(tk.END, "(none yet: make one on the 🧮 Preset Generator tab)"
+                             if g == self.CUSTOM_GROUPS[1] else "(none)")
+        view["show_group"] = show_group
+        glist.bind("<<ListboxSelect>>", show_group)
+        plist.bind("<<ListboxSelect>>", on_select)
+        plist.bind("<Double-Button-1>", on_play)
+        plist.bind("<Return>", on_play)
+        if not hasattr(self, "preset_views"):
+            self.preset_views = []
+        self.preset_views.append(view)
+        self._fill_preset_view(view)
+        glist.selection_set(0)
+        show_group()
+        self._shuffle_bar(left)
+        return left
+
+    def _show_entry_info(self, view, e):
+        ex = e.key in self._shuffle_excluded()
+        if e.kind == "stock" and e.anim.raw_binary:
+            kind = "runs on the cube"
+        elif e.kind == "stock":
+            kind = f"{len(e.anim)} frames"
+        elif e.kind == "formula":
+            kind = "formula, runs on the cube (experimental)"
+        else:
+            kind = "drawn by this app and uploaded"
+        extra = ""
+        if e.group.startswith("🧪") or e.kind == "formula":
+            extra = " Experimental: if the cube ever freezes, unplug it for a few seconds."
+        view["info"].configure(text=f"{e.name}  ·  {kind}{'  ·  left out of shuffle' if ex else ''}\n"
+                                    f"{e.description or ''}{extra}")
+        view["ex_btn"].configure(text="🔀 Put back in shuffle" if ex else "🚫 Leave out of shuffle")
+
+    def _fill_preset_view(self, view):
+        view["all"] = view["entries_fn"]()
+        groups = []
+        for g in view["order"]:
+            if g in groups:
+                continue
+            if any(e.group == g for e in view["all"]) or g == self.CUSTOM_GROUPS[1]:
+                groups.append(g)
+        for e in view["all"]:
+            if e.group not in groups:
+                groups.append(e.group)
+        view["groups"] = groups
+        gl = view["glist"]
+        sel = gl.curselection()
+        gl.delete(0, tk.END)
+        for g in groups:
+            gl.insert(tk.END, f"{g} ({sum(1 for e in view['all'] if e.group == g)})")
+        if sel and sel[0] < len(groups):
+            gl.selection_set(sel[0])
+
+    def _refresh_preset_views(self, keep=False):
+        for view in getattr(self, "preset_views", []):
+            psel = view["plist"].curselection()
+            top = view["plist"].yview()[0]
+            self._fill_preset_view(view)
+            view["show_group"]()
+            if keep and psel and psel[0] < view["plist"].size():
+                view["plist"].selection_set(psel[0])
+                view["plist"].yview_moveto(top)
+        self._refresh_tray()
+
+    def _init_stock_tab(self):
+        left = self._init_preset_view(
+            self.tab_stock, "Stock presets: the original Tittle set",
+            "All the original presets from the Tittle cloud, built in. Most are small programs that run on the cube "
+            "itself, so their preview is a simulation. Clock faces and music visualisers are on their own tabs.",
+            self._stock_entries, STOCK_GROUP_ORDER)
+        wcard = tk.Frame(left, bg="#0f172a", padx=10, pady=6)
+        wcard.pack(fill=tk.X, pady=(8, 0))
+        wr = tk.Frame(wcard, bg="#0f172a"); wr.pack(anchor=tk.W)
+        tk.Label(wr, text="🌦 Weather mode   Town:", font=("Segoe UI", 9, "bold"), fg="#38bdf8", bg="#0f172a").pack(side=tk.LEFT)
         self.weather_city = tk.StringVar(value=read_config(self.client.config_file).get("weather_city", ""))
-        tk.Entry(wr, textvariable=self.weather_city, width=22, bg="#020617", fg="#38bdf8", insertbackground="white",
+        tk.Entry(wr, textvariable=self.weather_city, width=20, bg="#020617", fg="#38bdf8", insertbackground="white",
                  bd=1).pack(side=tk.LEFT, padx=4)
         tk.Button(wr, text="▶ Start", bg="#10b981", fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=8, pady=2,
                   cursor="hand2", command=self.on_weather_start).pack(side=tk.LEFT, padx=4)
@@ -3542,106 +4069,154 @@ class TittleDesktopApp:
                   cursor="hand2", command=self.on_weather_stop).pack(side=tk.LEFT)
         self.weather_lbl = tk.Label(wcard, text="Plays the stock weather animation for the weather outside, updated "
                                                 "every 30 minutes while this app is open (weather from open-meteo.com).",
-                                    font=("Segoe UI", 8), fg="#94a3b8", bg="#0f172a", wraplength=520, justify=tk.LEFT)
-        self.weather_lbl.pack(anchor=tk.W, pady=(4, 0))
+                                    font=("Segoe UI", 8), fg="#94a3b8", bg="#0f172a", wraplength=540, justify=tk.LEFT)
+        self.weather_lbl.pack(anchor=tk.W, pady=(2, 0))
 
-        def show_group(_e=None):
-            sel = self.stock_groups.curselection()
-            g = groups[sel[0]] if sel else groups[0]
-            self._stock_shown = [a for gg, a in self.stock if gg == g]
-            self.stock_list.delete(0, tk.END)
-            for a in self._stock_shown:
-                self.stock_list.insert(tk.END, a.name)
-        self.stock_groups.bind("<<ListboxSelect>>", show_group)
-        self.stock_list.bind("<<ListboxSelect>>", lambda e: self.on_select_stock())
-        self.stock_list.bind("<Double-Button-1>", lambda e: self.on_play_stock())
-        self.stock_list.bind("<Return>", lambda e: self.on_play_stock())
-        self.stock_groups.selection_set(0)
-        show_group()
+    def _init_custom_tab(self):
+        self._init_preset_view(
+            self.tab_custom, "Custom presets: made for this app",
+            "Not part of the original Tittle set. 🧪 On-cube presets are small programs that run on the cube like the "
+            "stock ones; 🧮 My formulas are the ones you make on the Preset Generator tab; ✨ 3D animations and 🎨 "
+            "look-alikes are drawn by this app and uploaded (smoothness and speed below apply to those).",
+            self._custom_entries, self.CUSTOM_GROUPS, custom=True)
 
-    def _init_experimental_tab(self):
-        tk.Label(self.tab_exp, text="Experimental on-cube presets", font=("Segoe UI", 11, "bold"), fg="#f8fafc",
-                 bg="#0f172a").pack(anchor=tk.W)
-        tk.Label(self.tab_exp, wraplength=980, justify=tk.LEFT, font=("Segoe UI", 9), fg="#94a3b8", bg="#0f172a",
-                 text="New presets made by Claude and Chad as small programs that run on the cube itself, the same way "
-                      "the stock moods do. They are not part of the original Tittle set. If the cube ever freezes, "
-                      "unplug it for a few seconds. Click to preview, double-click or Play to send.").pack(
-            anchor=tk.W, pady=(2, 8))
-        body = tk.Frame(self.tab_exp, bg="#0f172a")
-        body.pack(fill=tk.BOTH, expand=True)
-        self._preview_panel(body, "Click a preset to preview it. Double-click or Play sends it to the cube.").pack(
-            side=tk.RIGHT, fill=tk.Y, padx=(8, 0))
-        left = tk.Frame(body, bg="#1e293b", padx=10, pady=10)
-        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self._exp_shown = [a for g, a in self.stock if g == EXPERIMENTAL_GROUP]
-        self.exp_list = tk.Listbox(left, bg="#020617", fg="#e2e8f0", font=("Segoe UI", 11), bd=0, height=8,
-                                   selectbackground="#2563eb", activestyle="none", exportselection=False)
-        self.exp_list.pack(fill=tk.BOTH, expand=True)
-        for a in self._exp_shown:
-            self.exp_list.insert(tk.END, f"{a.name}  ·  {a.description}" if a.description else a.name)
-        if not self._exp_shown:
-            self.exp_list.insert(tk.END, "(none: stock/native_presets.json.gz is missing)")
-        self.exp_info = tk.Label(left, text="", font=("Segoe UI", 9), fg="#94a3b8", bg="#1e293b", wraplength=520,
-                                 justify=tk.LEFT)
-        self.exp_info.pack(anchor=tk.W, pady=(8, 0))
-        row = tk.Frame(left, bg="#1e293b")
-        row.pack(anchor=tk.W, pady=(6, 0))
+    # ---- shuffle: a random preset every few minutes ----
+    SHUFFLE_EVERY = [("1 minute", 1), ("5 minutes", 5), ("10 minutes", 10), ("15 minutes", 15), ("30 minutes", 30),
+                     ("1 hour", 60), ("2 hours", 120), ("4 hours", 240)]
+    SHUFFLE_POOLS = [("Stock and custom", "all"), ("Stock only", "stock"), ("Custom only", "custom"),
+                     ("On-cube only (stock + 🧪)", "oncube")]
 
-        def selected():
-            sel = self.exp_list.curselection()
-            return self._exp_shown[sel[0]] if sel and sel[0] < len(self._exp_shown) else None
+    def _shuffle_cfg(self):
+        c = read_config(self.client.config_file).get("shuffle", {})
+        return {"on": bool(c.get("on", False)), "minutes": int(c.get("minutes", 15)), "pool": c.get("pool", "all")}
 
-        def on_select(_e=None):
-            a = selected()
-            if a:
-                self.set_current(a)
-                self.exp_info.configure(text=f"{a.name} · ID {a.anim_id} v{a.version} · on-cube program. {a.description}")
+    def _shuffle_bar(self, parent):
+        if not hasattr(self, "shuffle_on"):
+            c = self._shuffle_cfg()
+            self.shuffle_on = tk.BooleanVar(value=c["on"])
+            self.shuffle_every = tk.StringVar(value=next((t for t, m in self.SHUFFLE_EVERY if m == c["minutes"]),
+                                                         "15 minutes"))
+            self.shuffle_pool = tk.StringVar(value=next((t for t, p in self.SHUFFLE_POOLS if p == c["pool"]),
+                                                        "Stock and custom"))
+            self.shuffle_labels = []
+            self._shuffle_job = None
+            self._shuffle_busy = False
+            if c["on"]:
+                self.root.after(8000, lambda: self._shuffle_arm(first=True))
+        bar = tk.Frame(parent, bg="#0f172a", padx=10, pady=6)
+        bar.pack(fill=tk.X, pady=(8, 0))
+        r = tk.Frame(bar, bg="#0f172a"); r.pack(anchor=tk.W)
+        tk.Checkbutton(r, text="🔀 Shuffle: a random preset every", variable=self.shuffle_on, command=self._shuffle_changed,
+                       font=("Segoe UI", 9, "bold"), fg="#38bdf8", bg="#0f172a", selectcolor="#1e293b",
+                       activebackground="#0f172a").pack(side=tk.LEFT)
+        self._dropdown(r, self.shuffle_every, [t for t, _m in self.SHUFFLE_EVERY],
+                       lambda _v: self._shuffle_changed(), width=10).pack(side=tk.LEFT, padx=4)
+        tk.Label(r, text="from", font=("Segoe UI", 9), fg="#cbd5e1", bg="#0f172a").pack(side=tk.LEFT)
+        self._dropdown(r, self.shuffle_pool, [t for t, _p in self.SHUFFLE_POOLS],
+                       lambda _v: self._shuffle_changed(), width=17).pack(side=tk.LEFT, padx=4)
+        tk.Button(r, text="⏭ Next", bg="#334155", fg="white", font=("Segoe UI", 9), bd=0, padx=8, pady=2,
+                  cursor="hand2", command=lambda: self._shuffle_fire(manual=True)).pack(side=tk.LEFT, padx=4)
+        lbl = tk.Label(bar, text="", font=("Segoe UI", 8), fg="#94a3b8", bg="#0f172a", wraplength=540, justify=tk.LEFT)
+        lbl.pack(anchor=tk.W, pady=(2, 0))
+        self.shuffle_labels.append(lbl)
+        self._shuffle_status()
 
-        def on_play(_e=None):
-            a = selected()
-            if a:
-                self.play_stock(a)
+    def _shuffle_status(self, text=None):
+        if text is None:
+            n = len(self._shuffle_pool_entries())
+            text = (f"Picks from {n} presets. Use 🚫 Leave out of shuffle on any preset you don't want. Off stops it."
+                    if not self.shuffle_on.get() else
+                    f"Shuffling {n} presets every {self.shuffle_every.get()}. Off (or unticking this) stops it. "
+                    "It skips a turn while the cube is switched off by its schedule.")
+        for lbl in getattr(self, "shuffle_labels", []):
+            lbl.configure(text=text)
 
-        def on_save():
-            a = selected()
-            if a:
-                self._save_stock_preset(a)
-        tk.Button(row, text="▶ Play", bg="#10b981", fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=10, pady=4,
-                  cursor="hand2", command=on_play).pack(side=tk.LEFT)
-        tk.Button(row, text="⭐ Add to Saved presets", bg="#a855f7", fg="white", font=("Segoe UI", 9, "bold"), bd=0,
-                  padx=10, pady=4, cursor="hand2", command=on_save).pack(side=tk.LEFT, padx=6)
-        self.exp_list.bind("<<ListboxSelect>>", on_select)
-        self.exp_list.bind("<Double-Button-1>", on_play)
-        self.exp_list.bind("<Return>", on_play)
+    def _shuffle_changed(self):
+        minutes = dict(self.SHUFFLE_EVERY).get(self.shuffle_every.get(), 15)
+        pool = dict(self.SHUFFLE_POOLS).get(self.shuffle_pool.get(), "all")
+        update_config(self.client.config_file, shuffle={"on": bool(self.shuffle_on.get()), "minutes": minutes,
+                                                         "pool": pool})
+        if self.shuffle_on.get():
+            self._shuffle_arm(first=True)
+        else:
+            self._shuffle_cancel()
+        self._shuffle_status()
+        self._refresh_tray()
 
-    def _selected_stock(self):
-        sel = self.stock_list.curselection()
-        return self._stock_shown[sel[0]] if sel and sel[0] < len(self._stock_shown) else None
+    def _shuffle_cancel(self):
+        if self._shuffle_job:
+            self.root.after_cancel(self._shuffle_job)
+            self._shuffle_job = None
 
-    def on_select_stock(self):
-        a = self._selected_stock()
-        if not a:
+    def _shuffle_arm(self, first=False):
+        self._shuffle_cancel()
+        if not self.shuffle_on.get():
             return
-        self.set_current(a)
-        kind = "on-cube program" if a.raw_binary else f"{len(a)} frames"
-        extra = "  Experimental: if the cube freezes, unplug it for a few seconds." if a.group == EXPERIMENTAL_GROUP else ""
-        self.stock_info.configure(text=f"{a.name} · {a.group} · ID {a.anim_id} v{a.version} · {kind}. "
-                                       f"{a.description}{extra}")
+        if first:
+            self._shuffle_job = self.root.after(500, self._shuffle_fire)
+            return
+        minutes = dict(self.SHUFFLE_EVERY).get(self.shuffle_every.get(), 15)
+        self._shuffle_job = self.root.after(minutes * 60 * 1000, self._shuffle_fire)
+
+    def _shuffle_pool_entries(self):
+        pool = dict(self.SHUFFLE_POOLS).get(self.shuffle_pool.get(), "all") if hasattr(self, "shuffle_pool") else "all"
+        if pool == "stock":
+            entries = self._stock_entries()
+        elif pool == "custom":
+            entries = self._custom_entries()
+        else:
+            entries = self._all_entries()
+            if pool == "oncube":
+                entries = [e for e in entries if e.kind != "gen"]
+        ex = self._shuffle_excluded()
+        return [e for e in entries if e.key not in ex]
+
+    def _shuffle_fire(self, manual=False):
+        self._shuffle_job = None
+        if not manual and not self.shuffle_on.get():
+            return
+        entries = self._shuffle_pool_entries()
+        last = getattr(self, "_shuffle_last", None)
+        if len(entries) > 1:
+            entries = [e for e in entries if e.key != last]
+        if not entries or not self.client.ip:
+            self._shuffle_status("Shuffle: nothing to pick from." if not entries else "Shuffle: no cube connected yet.")
+            self._shuffle_arm()
+            return
+        e = random.choice(entries)
+        self._shuffle_last = e.key
+
+        def go():
+            info = self.client.peek_mode()
+            if info is None:                 # switched off by its schedule (it doesn't answer then): skip a turn
+                self.events.put(("call", lambda: (self._shuffle_status(
+                    "Shuffle: the cube is off or not answering, trying again next time."), self._shuffle_arm())))
+                return
+            self.events.put(("call", lambda: self._shuffle_play(e)))
+        self._bg(go)
+
+    def _shuffle_play(self, e):
+        self._shuffle_busy = True
+        try:
+            self.play_entry(e)
+        finally:
+            self.root.after(2000, lambda: setattr(self, "_shuffle_busy", False))
+        self._shuffle_status(f"Shuffle: now playing '{e.name}' ({datetime.now().strftime('%H:%M')}). "
+                             f"Next in {self.shuffle_every.get()}." if self.shuffle_on.get()
+                             else f"Playing '{e.name}'.")
+        self._shuffle_arm()
+
+    def stop_shuffle(self, why=""):
+        if getattr(self, "shuffle_on", None) is not None and self.shuffle_on.get():
+            self.shuffle_on.set(False)
+            self._shuffle_changed()
+            if why:
+                self.client.log(f"[i] Shuffle stopped: {why}")
 
     def play_stock(self, a):
         self.set_current(a)
         self.client.upload_frames(a.name, a.frames, a.interval_ms, self.cur_intensity, a.anim_id, a.opcode,
                                   a.version, a.raw_interval, a.raw_binary)
-
-    def on_play_stock(self):
-        a = self._selected_stock()
-        if a:
-            self.play_stock(a)
-
-    def on_save_stock(self):
-        a = self._selected_stock()
-        if a:
-            self._save_stock_preset(a)
 
     def _save_stock_preset(self, a):
         presets = self._saved_presets()
@@ -3722,103 +4297,6 @@ class TittleDesktopApp:
             self._weather_job = self.root.after(30 * 60 * 1000, lambda: self._bg(self._weather_update, city))
         self.events.put(("call", ui))
 
-    def _init_official_presets_tab(self):
-        tk.Label(self.tab_presets, text="Look-alike moods (NOT the official animations)",
-                 font=("Segoe UI", 11, "bold"), fg="#f8fafc", bg="#0f172a").pack(anchor=tk.W, pady=(0, 4))
-        tk.Label(self.tab_presets, text="The real official moods were downloaded from the (now dead) Tittle cloud, so these are "
-                                        "look-alikes. To get the real ones back, see the ♻️ Originals tab.",
-                 font=("Segoe UI", 9), fg="#38bdf8", bg="#0f172a").pack(anchor=tk.W, pady=(0, 6))
-        self._motion_controls(self.tab_presets)
-
-        body = tk.Frame(self.tab_presets, bg="#0f172a")
-        body.pack(fill=tk.BOTH, expand=True)
-        self._preview_panel(body).pack(side=tk.RIGHT, fill=tk.Y, padx=(8, 0))
-        grid = tk.Frame(body, bg="#0f172a")
-        grid.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-
-        presets = [
-            ("🔥 Fireplace", All3DGenerators.fire, 90, "Flickering flames rising from the base"),
-            ("🌊 Wave", All3DGenerators.wave, 110, "Rolling oceanic 3D tidal swell moving across cube"),
-            ("🌧️ Rain", All3DGenerators.rain, 85, "Gentle blue rain droplets falling with floor splash"),
-            ("❄️ Snow", All3DGenerators.snow, 130, "Floating white snowflakes drifting with gentle air current"),
-            ("✨ Sparkle", All3DGenerators.sparkle, 100, "Random twinkling celestial points in 3D volume"),
-            ("🌌 Fireworks", All3DGenerators.fireworks, 90, "Rocket launch from bottom exploding into multi-color shell"),
-            ("🌀 Vortex", All3DGenerators.vortex, 90, "Swirling plasma funnel inside 8x8x8 volume"),
-            ("🌅 Sunset", All3DGenerators.sunset, 90, "A warm sun sinking and rising in an orange sky"),
-            ("🌟 Constellation", All3DGenerators.constellation, 90, "Twinkling stars joined by glowing lines"),
-            ("🔮 Snow Globe", All3DGenerators.snow_globe, 90, "Snow swirling round and settling on the floor"),
-            ("🎊 Confetti", All3DGenerators.confetti, 90, "Bright confetti in every colour tumbling down"),
-        ]
-
-        self.preset_registry += [("look", n, g) for n, g, _i, _d in presets]
-        for i, (name, gen_func, interval, desc) in enumerate(presets):
-            card = tk.Frame(grid, bg="#1e293b", padx=10, pady=6, bd=1, relief=tk.FLAT)
-            card.grid(row=i // 3, column=i % 3, sticky="nsew", padx=4, pady=3)
-
-            tk.Label(card, text=name, font=("Segoe UI", 10, "bold"), fg="#ffffff", bg="#1e293b").pack(anchor=tk.W)
-            tk.Label(card, text=desc, font=("Segoe UI", 8), fg="#94a3b8", bg="#1e293b").pack(anchor=tk.W, pady=(2, 6))
-
-            btn = tk.Button(card, text="Play Preset", bg="#3b82f6", fg="white", font=("Segoe UI", 8, "bold"),
-                            bd=0, padx=8, pady=4, cursor="hand2",
-                            command=lambda n=name, g=gen_func, itv=interval: self.play_generator(n, g, itv))
-            btn.pack(anchor=tk.E)
-            self._click_to_preview(card, lambda n=name, g=gen_func, itv=interval: self.preview_generator(n, g, itv))
-
-        for c in range(3):
-            grid.columnconfigure(c, weight=1)
-
-    # --------------------------------------------------------------------------
-    # TAB 3: NOVEL 3D PRESETS & FAIRIES (User Favorite!)
-    # --------------------------------------------------------------------------
-    def _init_novel_presets_tab(self):
-        tk.Label(self.tab_novel, text="✨ 3D presets (new designs, not the originals)",
-                 font=("Segoe UI", 11, "bold"), fg="#f8fafc", bg="#0f172a").pack(anchor=tk.W, pady=(0, 4))
-        tk.Label(self.tab_novel, text="Each one is uploaded once and then loops on the cube by itself.",
-                 font=("Segoe UI", 9), fg="#38bdf8", bg="#0f172a").pack(anchor=tk.W, pady=(0, 6))
-        self._motion_controls(self.tab_novel)
-
-        # Other Novel Presets
-        body = tk.Frame(self.tab_novel, bg="#0f172a")
-        body.pack(fill=tk.BOTH, expand=True)
-        self._preview_panel(body).pack(side=tk.RIGHT, fill=tk.Y, padx=(8, 0))
-        novel_grid = tk.Frame(body, bg="#0f172a")
-        novel_grid.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-
-        generators = [
-            ("🌀 4D Tesseract", All3DGenerators.tesseract, 85, "Projection of 4D hypercube turning inside-out", 16),
-            ("🧚 Fairies", All3DGenerators.fairies, 80, "Eight glowing dots drifting with short trails", 16),
-            ("🪼 Deep Abyss Jellyfish", All3DGenerators.jellyfish, 95, "Bioluminescent dome pulsing upward with tentacles", 16),
-            ("🧬 DNA Double Helix", All3DGenerators.dna, 80, "Spinning magenta & cyan strands with golden base pairs", 16),
-            ("🌧️ True 3D Matrix Rain", All3DGenerators.matrix_rain, 80, "Phosphor green falling code cascading across all depths", 16),
-            ("🌊 Acoustic Ripple", All3DGenerators.acoustic, 90, "Concentric spherical sound shockwaves (safely clamped)", 16),
-            # New presets designed with Claude
-            ("🆕 🌌 Aurora", All3DGenerators.aurora, 90, "Green-to-violet northern-light curtains rippling overhead", 24),
-            ("🆕 🫧 Lava Lamp", All3DGenerators.lava_lamp, 100, "Warm blobs rising, merging and sinking in purple glass", 32),
-            ("🆕 🌀 Spiral Galaxy", All3DGenerators.galaxy, 90, "Two-armed galaxy turning around a glowing core", 24),
-            ("🆕 ❤️ Heartbeat", All3DGenerators.heartbeat, 60, "A 3D heart that beats twice, then rests", 24),
-            ("🆕 🚀 Warp Speed", All3DGenerators.warp_speed, 70, "Starfield streaking towards you", 16),
-            ("🆕 🎨 Plasma", All3DGenerators.plasma, 90, "Soft rainbow plasma flowing through the whole cube", 32),
-            ("🆕 🏀 Bouncing Balls", All3DGenerators.bouncing_balls, 70, "Three balls bouncing off the floor with trails", 32),
-            ("🆕 🌈 Rainbow Spin", All3DGenerators.rainbow_spin, 80, "A rainbow wheel spinning round the cube", 24),
-        ]
-
-        self.preset_registry += [("3d", t.replace("🆕 ", ""), g) for t, g, _i, _d, _n in generators]
-        for idx, (title, func, itv, desc, nframes) in enumerate(generators):
-            card = tk.Frame(novel_grid, bg="#1e293b", padx=10, pady=3)
-            card.grid(row=idx // 3, column=idx % 3, sticky="nsew", padx=4, pady=3)
-
-            tk.Label(card, text=title, font=("Segoe UI", 10, "bold"), fg="#ffffff", bg="#1e293b").pack(anchor=tk.W)
-            tk.Label(card, text=desc, font=("Segoe UI", 8), fg="#94a3b8", bg="#1e293b").pack(anchor=tk.W, pady=(0, 2))
-
-            btn = tk.Button(card, text="Play 3D Loop", bg="#2563eb", fg="white", font=("Segoe UI", 8, "bold"),
-                            bd=0, padx=8, pady=1, cursor="hand2",
-                            command=lambda t=title, f=func, i=itv, n=nframes: self.play_generator(t, f, i, n))
-            btn.pack(anchor=tk.E)
-            self._click_to_preview(card, lambda t=title, f=func, i=itv, n=nframes: self.preview_generator(t, f, i, n))
-
-        for c in range(3):
-            novel_grid.columnconfigure(c, weight=1)
-
     # --------------------------------------------------------------------------
     # TAB 4: 3D CLOCK
     # --------------------------------------------------------------------------
@@ -3827,17 +4305,23 @@ class TittleDesktopApp:
         self.clock_time_lbl = tk.Label(self.tab_clock, text=datetime.now().strftime("%H:%M:%S"),
                                        font=("Consolas", 20, "bold"), fg="#38bdf8", bg="#0f172a")
         self.clock_time_lbl.pack(anchor=tk.W, pady=(2, 8))
+        cbody = tk.Frame(self.tab_clock, bg="#0f172a")
+        cbody.pack(fill=tk.BOTH, expand=True)
+        self._preview_panel(cbody, "Click a face to preview it (the simulated clock runs from 10:08).").pack(
+            side=tk.RIGHT, fill=tk.Y, padx=(8, 0))
+        ccol = tk.Frame(cbody, bg="#0f172a")
+        ccol.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         def btn(parent, text, cmd, bg="#334155"):
             return tk.Button(parent, text=text, bg=bg, fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=10, pady=5,
                              cursor="hand2", command=cmd)
 
-        faces = tk.Frame(self.tab_clock, bg="#1e293b", padx=15, pady=12)
+        faces = tk.Frame(ccol, bg="#1e293b", padx=15, pady=12)
         self.clock_b_frame = faces
         faces.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
         tk.Label(faces, text="A · The cube's own clock faces", font=("Segoe UI", 10, "bold"),
                  fg="#38bdf8", bg="#1e293b").pack(anchor=tk.W)
-        tk.Label(faces, wraplength=900, justify=tk.LEFT, font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b",
+        tk.Label(faces, wraplength=560, justify=tk.LEFT, font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b",
                  text="The official clock faces run on the cube and keep time by themselves, even with this computer "
                       "off. Sending one also sets the cube's clock from this computer.").pack(anchor=tk.W, pady=(2, 6))
         self.clock_list, self.clock_info = self._cm_list(faces, "clock", self.on_clock_face)
@@ -3855,11 +4339,11 @@ class TittleDesktopApp:
         btn(adv, "Sync", self.on_sync_clock).pack(side=tk.LEFT, padx=6)
         btn(adv, "🔍 Find faces the cube holds", self.on_find_faces).pack(side=tk.LEFT)
 
-        live = tk.Frame(self.tab_clock, bg="#1e293b", padx=15, pady=12)
+        live = tk.Frame(ccol, bg="#1e293b", padx=15, pady=12)
         live.pack(fill=tk.X)
         tk.Label(live, text="B · App-drawn clock (works on any cube)", font=("Segoe UI", 10, "bold"),
                  fg="#38bdf8", bg="#1e293b").pack(anchor=tk.W)
-        tk.Label(live, wraplength=900, justify=tk.LEFT, font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b",
+        tk.Label(live, wraplength=560, justify=tk.LEFT, font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b",
                  text="Shows the hours (orange) and minutes (blue) in turn on the front of the cube. This uses the "
                       "computer's clock: the app redraws it every minute, so keep the app open. Playing anything else "
                       "stops it.").pack(anchor=tk.W, pady=(2, 6))
@@ -3885,7 +4369,7 @@ class TittleDesktopApp:
         lb.configure(yscrollcommand=sb.set)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
         lb.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        info = tk.Label(parent, text="", font=("Segoe UI", 9), fg="#94a3b8", bg="#1e293b", wraplength=900,
+        info = tk.Label(parent, text="", font=("Segoe UI", 9), fg="#94a3b8", bg="#1e293b", wraplength=560,
                         justify=tk.LEFT)
         info.pack(anchor=tk.W, pady=(4, 0))
         lb.bind("<Double-Button-1>", lambda e: on_play())
@@ -3901,7 +4385,8 @@ class TittleDesktopApp:
         lb.delete(0, tk.END)
         items = self.cm_library.get(kind, [])
         for a in items:
-            lb.insert(tk.END, f"{a.name}   ·   {a.group}   ·   ID {a.anim_id} v{a.version}")
+            lb.insert(tk.END, f"{a.name}   ·   {a.description.replace('Clock: ', '').replace('Music: ', '')}"
+                      if a.description else f"{a.name}   ·   ID {a.anim_id} v{a.version}")
         if items:
             info.configure(text=f"{len(items)} available. Click one, then double-click or press the button to send it.")
         else:
@@ -3922,6 +4407,9 @@ class TittleDesktopApp:
         attach_preview(a, self.previews)
         if a.preview_frames or (a.frames and any(any(f) for f in a.frames) and not a.raw_binary):
             self.set_current(a)
+        _lb, info = self.cm_widgets[kind]
+        info.configure(text=f"{a.name}: {re.sub(r'^(Clock|Music): ', '', a.description) or 'no description'}"
+                            f"  (ID {a.anim_id} v{a.version})")
         if kind == "clock":
             self.clock_face_var.set(str(a.anim_id)); self.clock_ver_var.set(str(a.version))
         else:
@@ -3984,7 +4472,12 @@ class TittleDesktopApp:
 
     def _other_action(self, method, args):
         """Anything else shown on the cube (preset, colour, Off, stored mood...) stops the live clock,
-        otherwise the clock would take over again at the next minute."""
+        otherwise the clock would take over again at the next minute. A lamp colour, gradient, clock or music
+        stops the shuffle (presets played by hand don't: the shuffle just carries on from them)."""
+        stops_shuffle = (method in ("set_solid_color", "sync_clock", "set_music_mode")
+                         or (method == "upload_frames" and args and str(args[0]).startswith(("Clock ", "Gradient"))))
+        if stops_shuffle and not getattr(self, "_shuffle_busy", False):
+            self.stop_shuffle("something else (a colour, clock or music) was put on the cube")
         is_clock = method == "upload_frames" and args and str(args[0]).startswith("Clock ")
         if getattr(self, "live_clock_on", False) and not is_clock:
             self.toggle_live_clock()
@@ -4037,9 +4530,14 @@ class TittleDesktopApp:
     def _init_music_tab(self):
         tk.Label(self.tab_music, text="Music visualizer", font=("Segoe UI", 11, "bold"),
                  fg="#f8fafc", bg="#0f172a").pack(anchor=tk.W, pady=(0, 6))
-        box = tk.Frame(self.tab_music, bg="#1e293b", padx=15, pady=12)
-        box.pack(fill=tk.BOTH, expand=True)
-        tk.Label(box, wraplength=900, justify=tk.LEFT, font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b",
+        mbody = tk.Frame(self.tab_music, bg="#0f172a")
+        mbody.pack(fill=tk.BOTH, expand=True)
+        self._preview_panel(mbody, "Click a visualizer to preview it. The preview plays along to a made-up song, "
+                                   "since the cube listens with its own microphone.").pack(side=tk.RIGHT, fill=tk.Y,
+                                                                                          padx=(8, 0))
+        box = tk.Frame(mbody, bg="#1e293b", padx=15, pady=12)
+        box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        tk.Label(box, wraplength=560, justify=tk.LEFT, font=("Segoe UI", 9), fg="#cbd5e1", bg="#1e293b",
                  text="The cube listens with its own microphone and runs the visualizer itself, so put it near the "
                       "music. Pick a visualizer and press Start.").pack(anchor=tk.W, pady=(0, 6))
         self.music_list, self.music_info = self._cm_list(box, "music", self.on_music)
@@ -4082,40 +4580,24 @@ class TittleDesktopApp:
             self.client.set_music_mode(style_id=sid, sensitivity=sens, intensity=self.cur_intensity, version=ver)
 
     # --------------------------------------------------------------------------
-    # PICTURE -> LIGHT MODE (uses tittle_image.py, which needs Pillow)
+    # PRESET GENERATOR: colour formulas that run on the cube (the formula player, see tittle_formula.py)
     # --------------------------------------------------------------------------
-    @staticmethod
-    def _load_image_tool():
-        here = os.path.dirname(os.path.abspath(__file__))
-        for extra in (here, os.path.join(here, "..", "tittle-image"), os.path.join(here, "..", "image-tool")):
-            if os.path.isfile(os.path.join(extra, "tittle_image.py")) and extra not in sys.path:
-                sys.path.append(extra)
-        try:
-            import tittle_image
-            return tittle_image, None
-        except ImportError as e:
-            return None, str(e)
-
     def _init_picture_tab(self):
-        it, err = self._load_image_tool()
-        self.image_tool, self.pic_result, self.pic_path = it, None, None
-        tk.Label(self.tab_pic, text="Make a new preset", font=("Segoe UI", 11, "bold"),
+        import tittle_formula as F
+        self.gen_anim = None
+        tk.Label(self.tab_pic, text="Make a new preset that runs on the cube", font=("Segoe UI", 11, "bold"),
                  fg="#f8fafc", bg="#0f172a").pack(anchor=tk.W)
-        if it is None:
-            tk.Label(self.tab_pic, wraplength=900, justify=tk.LEFT, font=("Segoe UI", 10), fg="#fbbf24", bg="#0f172a",
-                     text="This tab needs the image tool (tittle_image.py, next to this file) and the Pillow package.\n"
-                          "Install Pillow once with:   pip install pillow   then restart the app.\n"
-                          f"({err})").pack(anchor=tk.W, pady=10)
-            return
-        tk.Label(self.tab_pic, font=("Segoe UI", 9), fg="#94a3b8", bg="#0f172a",
-                 text="Convert a picture directly, or let any AI (ChatGPT, Gemini, Claude…) design one from your "
-                      "idea or picture.").pack(anchor=tk.W, pady=(2, 8))
+        tk.Label(self.tab_pic, font=("Segoe UI", 9), fg="#94a3b8", bg="#0f172a", wraplength=980, justify=tk.LEFT,
+                 text="A preset here is a colour formula: a few lines of maths that say what colour each light is at "
+                      "each moment. The app packs it into a small player program that runs on the cube, like the "
+                      "stock presets, so it's smooth and loops forever. Ask any AI chat to write one, or write your "
+                      "own. Experimental: if the cube ever freezes, unplug it for a few seconds.").pack(anchor=tk.W, pady=(2, 8))
         body = tk.Frame(self.tab_pic, bg="#0f172a")
         body.pack(fill=tk.BOTH, expand=True)
+        self._preview_panel(body, "The preview runs the formula exactly as the cube will.").pack(
+            side=tk.RIGHT, fill=tk.Y, padx=(8, 0))
         left = tk.Frame(body, bg="#0f172a")
-        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 10))
-        right = tk.Frame(body, bg="#1e293b", padx=10, pady=10)
-        right.pack(side=tk.RIGHT, fill=tk.Y)
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         def card(title):
             f = tk.Frame(left, bg="#1e293b", padx=12, pady=8)
@@ -4126,127 +4608,127 @@ class TittleDesktopApp:
         def btn(parent, text, cmd, bg="#334155"):
             return tk.Button(parent, text=text, bg=bg, fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=10,
                              pady=4, cursor="hand2", command=cmd)
-        lab = lambda p, t, **kw: tk.Label(p, text=t, font=("Segoe UI", 9), fg=kw.pop("fg", "#cbd5e1"), bg="#1e293b", **kw)
+        lab = lambda p, t, **kw: tk.Label(p, text=t, font=kw.pop("font", ("Segoe UI", 9)), fg=kw.pop("fg", "#cbd5e1"),
+                                          bg="#1e293b", **kw)
 
-        c1 = card("A · From a picture (free, offline)")
+        c1 = card("1 · Ask an AI (ChatGPT, Gemini, Claude…)")
         r = tk.Frame(c1, bg="#1e293b"); r.pack(fill=tk.X, pady=4)
-        btn(r, "🖼️ Choose picture…", self.on_pic_choose).pack(side=tk.LEFT)
-        self.pic_name = lab(r, "  no picture yet")
-        self.pic_name.pack(side=tk.LEFT)
-        r = tk.Frame(c1, bg="#1e293b"); r.pack(fill=tk.X)
-        lab(r, "Effect").pack(side=tk.LEFT)
-        self.pic_effect = tk.StringVar(value="spin")
-        self._dropdown(r, self.pic_effect, list(it.EFFECTS),
-                       lambda v: self.pic_help.configure(text=it.EFFECTS[v])).pack(side=tk.LEFT, padx=4)
-        lab(r, "Background").pack(side=tk.LEFT, padx=(8, 0))
-        self.pic_bg = tk.StringVar(value="sparkle")
-        self._dropdown(r, self.pic_bg, list(it.BACKGROUNDS)).pack(side=tk.LEFT, padx=4)
-        self.pic_keep = tk.BooleanVar(value=False)
-        tk.Checkbutton(r, text="Keep picture background", variable=self.pic_keep, bg="#1e293b", fg="#e2e8f0",
-                       selectcolor="#0f172a", activebackground="#1e293b", font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=8)
-        self.pic_help = lab(c1, it.EFFECTS["spin"], fg="#94a3b8")
-        self.pic_help.pack(anchor=tk.W)
-        btn(c1, "✨ Make animation", self.on_pic_make, "#2563eb").pack(anchor=tk.W, pady=(6, 0))
+        lab(r, "Describe it:").pack(side=tk.LEFT)
+        self.gen_idea = tk.Entry(r, width=40, bg="#0f172a", fg="#38bdf8", insertbackground="white", bd=1)
+        self.gen_idea.pack(side=tk.LEFT, padx=6)
+        btn(r, "📋 Copy the prompt", self.on_gen_prompt).pack(side=tk.LEFT, padx=4)
+        lab(c1, "e.g. \"a slow purple storm\" or \"green fireflies in a dark forest\". Paste the prompt into the AI "
+                "chat, then paste its whole answer below.", fg="#94a3b8", wraplength=560, justify=tk.LEFT).pack(anchor=tk.W)
 
-        c2 = card("B · With any AI chat")
-        r = tk.Frame(c2, bg="#1e293b"); r.pack(fill=tk.X, pady=(4, 0))
-        lab(r, "Style:").pack(side=tk.LEFT)
-        self.pic_style = tk.StringVar(value="formula" if hasattr(it, "build_formula_prompt") else "sprite")
-        for val, txt in (("formula", "Light formula: fills the cube like the stock moods"),
-                         ("sprite", "Picture: an 8x8 sprite that moves")):
-            tk.Radiobutton(r, text=txt, variable=self.pic_style, value=val, bg="#1e293b", fg="#e2e8f0",
-                           selectcolor="#0f172a", activebackground="#1e293b", font=("Segoe UI", 9)).pack(side=tk.LEFT)
-        r = tk.Frame(c2, bg="#1e293b"); r.pack(fill=tk.X, pady=4)
-        lab(r, "Describe it in words:").pack(side=tk.LEFT)
-        self.pic_idea = tk.Entry(r, width=34, bg="#0f172a", fg="#38bdf8", insertbackground="white", bd=1)
-        self.pic_idea.pack(side=tk.LEFT, padx=6)
-        lab(c2, "e.g. \"a jumping frog\" or \"a slow purple storm\". Text only, not a link.", fg="#94a3b8").pack(anchor=tk.W)
-        r = tk.Frame(c2, bg="#1e293b"); r.pack(fill=tk.X, pady=4)
-        self.pic_attach = tk.BooleanVar(value=False)
-        tk.Checkbutton(r, text="I'll also attach a picture in the AI chat", variable=self.pic_attach, bg="#1e293b",
-                       fg="#e2e8f0", selectcolor="#0f172a", activebackground="#1e293b",
-                       font=("Segoe UI", 9)).pack(side=tk.LEFT)
-        btn(r, "📋 Copy the prompt", self.on_pic_prompt).pack(side=tk.LEFT, padx=8)
-        lab(c2, "Paste the prompt into any AI chat, then paste its whole answer here:",
-            fg="#94a3b8").pack(anchor=tk.W)
-        self.pic_answer = tk.Text(c2, height=6, bg="#020617", fg="#e2e8f0", insertbackground="white", bd=0,
-                                  font=("Consolas", 9))
-        self.pic_answer.pack(fill=tk.X, pady=4)
-        btn(c2, "✨ Make animation from the answer", self.on_pic_answer, "#2563eb").pack(anchor=tk.W)
+        c2 = card("2 · The formula (paste the AI's answer, or write or edit it yourself)")
+        r = tk.Frame(c2, bg="#1e293b"); r.pack(fill=tk.X, pady=(4, 2))
+        lab(r, "Name").pack(side=tk.LEFT)
+        self.gen_name = tk.Entry(r, width=22, bg="#0f172a", fg="#38bdf8", insertbackground="white", bd=1)
+        self.gen_name.pack(side=tk.LEFT, padx=6)
+        lab(r, "Start from an example").pack(side=tk.LEFT, padx=(10, 0))
+        self.gen_example = tk.StringVar(value="")
+        self._dropdown(r, self.gen_example, [n for n, _d, _t in F.EXAMPLES], self.on_gen_example,
+                       width=16).pack(side=tk.LEFT, padx=4)
+        r = tk.Frame(c2, bg="#1e293b"); r.pack(fill=tk.X, pady=2)
+        lab(r, "Description").pack(side=tk.LEFT)
+        self.gen_desc = tk.Entry(r, width=60, bg="#0f172a", fg="#cbd5e1", insertbackground="white", bd=1)
+        self.gen_desc.pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
+        self.gen_text = tk.Text(c2, height=9, bg="#020617", fg="#e2e8f0", insertbackground="white", bd=0,
+                                font=("Consolas", 10), undo=True)
+        self.gen_text.pack(fill=tk.X, pady=4)
+        r = tk.Frame(c2, bg="#1e293b"); r.pack(fill=tk.X)
+        btn(r, "✨ Try it", self.on_gen_try, "#2563eb").pack(side=tk.LEFT)
+        btn(r, "⚡ Play on cube", self.on_gen_play, "#10b981").pack(side=tk.LEFT, padx=6)
+        btn(r, "💾 Save to Custom Presets", self.on_gen_save, "#a855f7").pack(side=tk.LEFT)
+        self.gen_status = tk.Label(c2, text="", font=("Segoe UI", 9), fg="#93c5fd", bg="#1e293b", wraplength=560,
+                                   justify=tk.LEFT)
+        self.gen_status.pack(anchor=tk.W, pady=(4, 0))
 
-        r = tk.Frame(left, bg="#0f172a"); r.pack(fill=tk.X)
-        btn(r, "⚡ Play on Cube", self.on_play_current, "#10b981").pack(side=tk.LEFT)
-        btn(r, "💾 Save JSON…", self.on_pic_save).pack(side=tk.LEFT, padx=6)
-        self.pic_status = tk.Label(r, text="", font=("Segoe UI", 9), fg="#93c5fd", bg="#0f172a",
-                                   wraplength=420, justify=tk.LEFT)
-        self.pic_status.pack(side=tk.LEFT, padx=6)
+        c3 = card("How formulas work")
+        lab(c3, "Each line is  name = maths.  Inputs: x, y, z (0-7, y is up), t (seconds), r (distance from the "
+                "centre, 0-6), a (angle round the middle, 0-1), pi.  Set h, s, v (hue, saturation, brightness, 0-1) "
+                "or r, g, b.  Functions: sin cos abs floor fract sqrt sat hash min max mix clamp step if rand.  "
+                "# starts a comment.", fg="#94a3b8", wraplength=560, justify=tk.LEFT, font=("Segoe UI", 8)).pack(anchor=tk.W)
+        self.on_gen_example(F.EXAMPLES[0][0])
 
-        tk.Label(right, text="Preview", font=("Segoe UI", 9, "bold"), fg="#38bdf8", bg="#1e293b").pack(anchor=tk.W)
-        self._make_cube_view(right).pack(pady=6)
+    def on_gen_example(self, name):
+        import tittle_formula as F
+        for n, d, t in F.EXAMPLES:
+            if n == name:
+                self.gen_name.delete(0, tk.END); self.gen_name.insert(0, n)
+                self.gen_desc.delete(0, tk.END); self.gen_desc.insert(0, d)
+                self.gen_text.delete("1.0", tk.END); self.gen_text.insert("1.0", t)
+                self.on_gen_try()
+                return
 
-    def on_pic_choose(self):
-        p = filedialog.askopenfilename(title="Choose a picture",
-                                       filetypes=[("Images", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"), ("All files", "*.*")])
-        if p:
-            self.pic_path = p
-            self.pic_name.configure(text="  " + os.path.basename(p))
-
-    def _pic_show(self, obj, msg):
-        self.pic_result = obj
-        self.set_current(animation_from_json(obj))
-        self.pic_status.configure(text=msg)
-
-    def on_pic_make(self):
-        if not self.pic_path:
-            messagebox.showinfo("Pick a picture", "Choose a picture first.")
-            return
-        try:
-            obj, frames = self.image_tool.make_offline(self.pic_path, self.pic_effect.get(), self.pic_bg.get(),
-                                                       keep_background=self.pic_keep.get())
-        except Exception as e:
-            messagebox.showerror("Could not convert", str(e))
-            return
-        self._pic_show(obj, f"Made '{obj['name']}' ({len(frames)} frames).")
-
-    def on_pic_prompt(self):
-        idea, picture = self.pic_idea.get().strip(), bool(self.pic_attach.get())
-        if not idea and not picture:
-            messagebox.showinfo("Describe it first", "Type an idea in words, or tick 'I'll also attach a picture'.")
-            return
-        if self.pic_style.get() == "formula" and hasattr(self.image_tool, "build_formula_prompt"):
-            prompt = self.image_tool.build_formula_prompt(idea, picture=picture)
-        else:
-            try:
-                prompt = self.image_tool.build_prompt(idea, picture=picture)
-            except TypeError:                     # an older tittle_image.py next to this file
-                prompt = self.image_tool.build_prompt(idea)
+    def on_gen_prompt(self):
+        import tittle_formula as F
         self.root.clipboard_clear()
-        self.root.clipboard_append(prompt)
-        self.pic_status.configure(text="Prompt copied. Paste it into any AI chat" +
-                                  (", attach your picture," if picture else "") + " and send.")
+        self.root.clipboard_append(F.build_prompt(self.gen_idea.get()))
+        self.gen_status.configure(text="Prompt copied. Paste it into any AI chat and send it, then paste the whole "
+                                       "answer into the box above and press ✨ Try it.", fg="#93c5fd")
 
-    def on_pic_answer(self):
-        text = self.pic_answer.get("1.0", tk.END)
-        if not text.strip():
-            messagebox.showinfo("Nothing pasted", "Paste the AI's answer into the box first.")
+    def _gen_formula(self):
+        """Read the box (an AI answer or a bare formula) -> formula dict, or None after showing the problem."""
+        import tittle_formula as F
+        raw = self.gen_text.get("1.0", tk.END)
+        name, desc, text = F.parse_reply(raw)
+        if name or desc:                        # it was a whole AI answer: tidy the box to just the formula
+            if name:
+                self.gen_name.delete(0, tk.END); self.gen_name.insert(0, name[:40])
+            if desc:
+                self.gen_desc.delete(0, tk.END); self.gen_desc.insert(0, desc[:200])
+            self.gen_text.delete("1.0", tk.END); self.gen_text.insert("1.0", text)
+        else:
+            text = raw.strip()
+        f = {"name": self.gen_name.get().strip() or "My formula", "description": self.gen_desc.get().strip(),
+             "text": text}
+        try:
+            F.parse(text)
+        except F.FormulaError as e:
+            self.gen_status.configure(text=f"⚠ {e}", fg="#f87171")
+            return None
+        return f
+
+    def on_gen_try(self):
+        f = self._gen_formula()
+        if not f:
             return
         try:
-            obj, frames, recipe = self.image_tool.make_from_recipe(text)
-        except Exception as e:
-            messagebox.showerror("Couldn't read that answer", str(e))
+            a = self._formula_anim(f)
+        except Exception as e:                   # noqa: BLE001
+            self.gen_status.configure(text=f"⚠ {e}", fg="#f87171")
             return
-        self._pic_show(obj, f"'{obj['name']}': {recipe.get('description', '')}")
+        self._extend_formula_preview(a)
+        self.gen_anim = a
+        self.set_current(a)
+        last = a.preview_frames[-1]
+        lit = sum(1 for i in range(512) if max(last[i * 3:i * 3 + 3]) > 12)
+        hint = ("  Everything is dark: try raising v (or r, g, b)." if lit == 0 else
+                "  Almost every light is bright: dimmer, sparser shapes usually look better on the cube." if lit > 480 else "")
+        self.gen_status.configure(text=f"'{f['name']}' works ({lit} of 512 lights on in this frame).{hint}",
+                                  fg="#93c5fd" if not hint else "#fbbf24")
 
-    def on_pic_save(self):
-        if not self.pic_result:
-            messagebox.showinfo("Nothing yet", "Make an animation first.")
+    def on_gen_play(self):
+        f = self._gen_formula()
+        if not f:
             return
-        safe = re.sub(r"[^\w\- ]", "", self.pic_result["name"]).strip().replace(" ", "_") or "animation"
-        p = filedialog.asksaveasfilename(title="Save animation", defaultextension=".json", initialfile=f"{safe}.json",
-                                         filetypes=[("Tittle animation", "*.json")])
-        if p:
-            self.image_tool.save_json(self.pic_result, p)
-            self.pic_status.configure(text=f"Saved {os.path.basename(p)}.")
+        a = self._formula_anim(f)
+        self._extend_formula_preview(a)
+        self.gen_anim = a
+        self.play_stock(a)
+        self.gen_status.configure(text=f"Sending '{f['name']}' to the cube (ID {a.anim_id}).", fg="#93c5fd")
+
+    def on_gen_save(self):
+        f = self._gen_formula()
+        if not f:
+            return
+        cfg = read_config(self.client.config_file)
+        formulas = [x for x in cfg.get("formulas", []) if isinstance(x, dict) and x.get("name") != f["name"]]
+        formulas.append(f)
+        update_config(self.client.config_file, formulas=formulas)
+        self._refresh_preset_views()
+        self.gen_status.configure(text=f"Saved '{f['name']}' to 🎨 Custom Presets → 🧮 My formulas.", fg="#93c5fd")
 
     # --------------------------------------------------------------------------
     # TAB 8: RECOVER THE OFFICIAL ANIMATIONS
@@ -5098,7 +5580,35 @@ class TittleDesktopApp:
         self.orient_lbl = tk.Label(r, text="", font=("Segoe UI", 9), fg="#94a3b8", bg="#1e293b")
         self.orient_lbl.pack(side=tk.LEFT, padx=8)
         self._describe_orientation()
+        self._init_startup_card(self.tab_settings)
         self._init_wifi_setup(self.tab_settings)
+
+    def _init_startup_card(self, parent):
+        where = {"win32": "system tray", "darwin": "menu bar"}.get(sys.platform, "tray")
+        card = tk.Frame(parent, bg="#1e293b", padx=15, pady=8)
+        card.pack(fill=tk.X, pady=(10, 0))
+        opts = dict(bg="#1e293b", fg="#e2e8f0", selectcolor="#0f172a", activebackground="#1e293b", font=("Segoe UI", 9))
+        cfg = read_config(self.client.config_file)
+        self.startup_var = tk.BooleanVar(value=startup_enabled())
+        self.startup_hidden = tk.BooleanVar(value=bool(cfg.get("startup_hidden", True)))
+        r = tk.Frame(card, bg="#1e293b"); r.pack(anchor=tk.W)
+        tk.Checkbutton(r, text="🚀 Run at startup (start Tittle Light when I log in)", variable=self.startup_var,
+                       command=self._on_startup, **opts).pack(side=tk.LEFT)
+        tk.Checkbutton(r, text=f"start hidden in the {where}", variable=self.startup_hidden,
+                       command=self._on_startup, **opts).pack(side=tk.LEFT, padx=12)
+        self.startup_lbl = tk.Label(card, text="Handy with 🔀 Shuffle or the schedule: the app is there without you "
+                                               "opening it.", font=("Segoe UI", 8), fg="#94a3b8", bg="#1e293b")
+        self.startup_lbl.pack(anchor=tk.W)
+
+    def _on_startup(self):
+        update_config(self.client.config_file, startup_hidden=bool(self.startup_hidden.get()))
+        err = set_startup(bool(self.startup_var.get()), hidden=bool(self.startup_hidden.get()))
+        if err:
+            self.startup_var.set(startup_enabled())
+            self.startup_lbl.configure(text=f"Couldn't change it: {err}", fg="#f87171")
+        else:
+            self.startup_lbl.configure(text="Starts when you log in." if self.startup_var.get()
+                                       else "Won't start by itself.", fg="#94a3b8")
 
     def _init_wifi_setup(self, parent):
         tk.Label(parent, text="Connect a reset cube to Wi-Fi", font=("Segoe UI", 11, "bold"), fg="#f8fafc",
@@ -5605,7 +6115,79 @@ class TittleDesktopApp:
         threading.Thread(target=lambda: self.client.sniff_and_connect(forced_ip=ip), daemon=True).start()
 
     def on_click_off(self):
+        self.stop_shuffle("the cube was switched off")
         threading.Thread(target=self.client.turn_off, daemon=True).start()
+
+
+# ---------------- start with the computer (Windows: Run key, Mac: LaunchAgent, Linux: autostart) ----------------
+STARTUP_NAME = "TittleLight"
+MAC_AGENT = os.path.expanduser("~/Library/LaunchAgents/com.claudeandchad.tittlelight.plist")
+LINUX_AUTOSTART = os.path.expanduser("~/.config/autostart/tittlelight.desktop")
+
+
+def startup_command(hidden=True):
+    """How to start this app: the frozen app itself, or Python with this file."""
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable]
+    else:
+        py = sys.executable
+        if sys.platform == "win32":
+            w = os.path.join(os.path.dirname(py), "pythonw.exe")
+            py = w if os.path.exists(w) else py
+        cmd = [py, os.path.abspath(__file__)]
+    return cmd + (["--hidden"] if hidden else [])
+
+
+def startup_enabled():
+    try:
+        if sys.platform == "win32":
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
+                winreg.QueryValueEx(k, STARTUP_NAME)
+            return True
+        if sys.platform == "darwin":
+            return os.path.exists(MAC_AGENT)
+        return os.path.exists(LINUX_AUTOSTART)
+    except Exception:
+        return False
+
+
+def set_startup(enabled, hidden=True):
+    """Turn 'start when I log in' on or off. Returns None, or an error message."""
+    try:
+        cmd = startup_command(hidden)
+        if sys.platform == "win32":
+            import subprocess, winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
+                                winreg.KEY_SET_VALUE) as k:
+                if enabled:
+                    winreg.SetValueEx(k, STARTUP_NAME, 0, winreg.REG_SZ, subprocess.list2cmdline(cmd))
+                else:
+                    try:
+                        winreg.DeleteValue(k, STARTUP_NAME)
+                    except FileNotFoundError:
+                        pass
+        elif sys.platform == "darwin":
+            import plistlib
+            if enabled:
+                os.makedirs(os.path.dirname(MAC_AGENT), exist_ok=True)
+                with open(MAC_AGENT, "wb") as fh:
+                    plistlib.dump({"Label": "com.claudeandchad.tittlelight", "ProgramArguments": cmd,
+                                   "RunAtLoad": True, "ProcessType": "Interactive"}, fh)
+            elif os.path.exists(MAC_AGENT):
+                os.remove(MAC_AGENT)
+        else:
+            import shlex
+            if enabled:
+                os.makedirs(os.path.dirname(LINUX_AUTOSTART), exist_ok=True)
+                with open(LINUX_AUTOSTART, "w") as fh:
+                    fh.write("[Desktop Entry]\nType=Application\nName=Tittle Light\n"
+                             f"Exec={' '.join(shlex.quote(c) for c in cmd)}\nX-GNOME-Autostart-enabled=true\n")
+            elif os.path.exists(LINUX_AUTOSTART):
+                os.remove(LINUX_AUTOSTART)
+        return None
+    except Exception as e:                                     # noqa: BLE001
+        return str(e)
 
 
 # ==============================================================================
@@ -5645,6 +6227,7 @@ def enable_dpi_awareness():
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Tittle Light 8x8x8 cube desktop control center")
     ap.add_argument("--ip", help="cube IP address to try first")
+    ap.add_argument("--hidden", action="store_true", help="start in the tray / menu bar without opening the window")
     args = ap.parse_args(argv)
     if tk is None:
         print("tkinter is not available. On Linux install it with: sudo apt install python3-tk")
@@ -5652,16 +6235,17 @@ def main(argv=None):
     enable_dpi_awareness()
     root = tk.Tk()
     root.withdraw()
-    splash = show_loading_window(root)
+    splash = None if args.hidden else show_loading_window(root)
     try:
         import pyi_splash                    # the Windows app's own splash (shown before Python starts)
         pyi_splash.close()
     except Exception:
         pass
-    TittleDesktopApp(root, initial_ip=args.ip)
+    app = TittleDesktopApp(root, initial_ip=args.ip)
     if splash:
         splash.destroy()
-    root.deiconify()
+    if not (args.hidden and getattr(app, "tray", None)):
+        root.deiconify()
     root.mainloop()
     return 0
 

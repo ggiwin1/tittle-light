@@ -2,6 +2,30 @@
 
 The version is shown in the desktop app's window title. Newest first.
 
+## 2026.12.08-r18
+
+- **Two preset views instead of four.** ⭐ **Stock Presets** has all the original presets; 🎨 **Custom Presets**
+  has everything made for this app (🧪 on-cube presets, 🧮 your formulas, ✨ 3D animations, 🎨 look-alikes).
+  Both work the same way: groups on the left, presets in the middle, the preview on the right, and a
+  description for every preset underneath.
+- **32 new on-cube presets** (36 in all), from Ocean Swell, Lava Flow and Spiral Galaxy to Fireworks Show,
+  Hourglass, Falling Blocks and Rainbow Snake. They're in 🎨 Custom Presets → 🧪 On-cube.
+- **🔀 Shuffle.** Plays a random preset every 1 minute to 4 hours, from stock, custom or both. **🚫 Leave out
+  of shuffle** skips presets you don't like. Also in the tray / menu bar menu.
+- **🧮 Preset Generator makes on-cube presets.** Any AI chat (or you) writes a short colour formula; the app
+  packs it into a small player program that runs on the cube, like the stock presets. The preview runs the
+  formula exactly as the cube will. Save them to 🎨 Custom Presets → 🧮 My formulas. Experimental.
+- **🌈 Lamp gradients.** Lay a colour gradient through the cube: ten presets, your own colour stops, six
+  directions, and save your own.
+- **Clock faces and music visualizers are built in** (7 faces, 12 visualizers), each with a 3D preview. The
+  clock preview runs a simulated clock and the music preview plays along to a made-up song.
+- **Run at startup** (⚙ Settings) on Windows and Mac, optionally hidden in the tray / menu bar.
+- **Mac menu bar icon** with the same menu as the Windows tray icon; closing the window keeps the app running.
+- **Preview fixes:** on-cube presets no longer play about twice too fast; Color Ball no longer freezes; Atom no
+  longer shows 5 yellow dots at the top; Radiant is red turning slowly to pink; Ping Pong plays. Slow presets
+  (Radiant, Sunrise, Sunset, Lava Lamp, Colorpallets) get a ten-minute preview, since they take minutes on
+  the cube.
+
 ## 2026.12.08-r17
 
 - **New 3D preview.** Every preview now shows the cube in 3D like the AI Studio version: glowing LEDs
