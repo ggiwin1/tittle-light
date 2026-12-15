@@ -6,15 +6,14 @@
 #include "../tittle_sdk.h"
 #include "formula_tables.h"
 
-const uint32_t preset_timer = 40;          /* 40 ms a frame: 25 frames a second (tittle_formula.FRAME_MS) */
+const uint32_t preset_timer = 1;           /* redraw as often as the cube allows: 10 ms timer + 10 ms to show */
 
-#define MAX_CODE 1000
-/* "TFML", format 1, mode (0 = h/s/v, 1 = r/g/b), length (u16), bytecode. Default: a slow rainbow. */
-__attribute__((used, aligned(4))) static const volatile uint8_t formula[8 + MAX_CODE] = {
-    'T', 'F', 'M', 'L', 1, 0, 39, 0,          /* h = t / 6 + r / 8; v = 0.6 */
-    1, 0, 0, 1, 0, 41, 9, 1, 0, 0, 1, 0, 41, 10, 5, 1, 0, 0, 6, 0, 13, 6, 1, 0, 0, 8, 0, 13, 10, 41, 8,
-    1, 154, 153, 0, 0, 41, 10, 0,
-};
+#define MAX_CODE 1200
+/* "TFML", format 2, mode (0 = h/s/v, 1 = r/g/b), code length (u16), dt (i32, seconds per frame in 16.16),
+ * wrap (u32, frames after which t starts again from 0), then the code: u16 length of the frame part, the frame part
+ * (run once a frame), the voxel part (run for every light). The app works out dt from how long a frame takes, so t
+ * runs in real seconds. Default: a slow rainbow (formula_tables.h). */
+__attribute__((used, aligned(4))) static const volatile uint8_t formula[16 + MAX_CODE] = { TFML_DEFAULT };
 
 #define ONE 65536
 #define I32_MAX 2147483647
@@ -97,85 +96,104 @@ static int32_t f_hash(int32_t a)
 
 static uint8_t to_byte(int32_t v) { return v <= 0 ? 0 : v >= 65280 ? 255 : (uint8_t)(v >> 8); }
 
-static int32_t V[16];
+static int32_t V[64];
+static uint8_t prog[MAX_CODE];              /* the code, copied to RAM (faster than reading flash) */
+static int prog_len, prog_split;
 
-void preset_init(void) { }
-
-void preset_tick(uint32_t frame)
+void preset_init(void)
 {
     int len = formula[6] | formula[7] << 8;
     if (len > MAX_CODE) len = MAX_CODE;
+    for (int i = 0; i < len; i++) prog[i] = formula[16 + i];
+    int split = len >= 2 ? (prog[0] | prog[1] << 8) : 0;
+    if (split > len - 2) split = len - 2;
+    if (split < 0) split = 0;
+    prog_len = len;
+    prog_split = split;
+}
+
+static void run(int pc, int end, int32_t X, int32_t Y, int32_t Z, int32_t T, int32_t R, int32_t A)
+{
+    int32_t st[18];
+    int sp = 0;
+    while (pc < end) {
+        uint8_t op = prog[pc++];
+        int32_t a, b, c;
+        if (op == 0) break;
+        if (sp > 16) break;                       /* never overflow the stack */
+        switch (op) {
+        case 1:
+            if (pc + 4 > end) { pc = end; break; }
+            st[sp++] = (int32_t)(prog[pc] | prog[pc + 1] << 8 | prog[pc + 2] << 16 | (uint32_t)prog[pc + 3] << 24);
+            pc += 4; break;
+        case 2: st[sp++] = X; break;
+        case 3: st[sp++] = Y; break;
+        case 4: st[sp++] = Z; break;
+        case 5: st[sp++] = T; break;
+        case 6: st[sp++] = R; break;
+        case 7: st[sp++] = A; break;
+        case 8: st[sp++] = (int32_t)(rnd() & 0xFFFF); break;
+        case 40: if (pc >= end) { pc = end; break; } st[sp++] = V[prog[pc++] & 63]; break;
+        case 41: if (sp < 1 || pc >= end) { pc = end; break; } V[prog[pc++] & 63] = st[--sp]; break;
+        default:
+            if (op >= 10 && op <= 18) {
+                if (sp < 2) { pc = end; break; }
+                b = st[--sp]; a = st[--sp];
+                switch (op) {
+                case 10: a = sat32((int64_t)a + b); break;
+                case 11: a = sat32((int64_t)a - b); break;
+                case 12: a = f_mul(a, b); break;
+                case 13: a = f_div(a, b); break;
+                case 14: a = f_mod(a, b); break;
+                case 15: a = a < b ? a : b; break;
+                case 16: a = a > b ? a : b; break;
+                case 17: a = a < b ? ONE : 0; break;
+                default: a = a > b ? ONE : 0; break;
+                }
+                st[sp++] = a;
+            } else if (op >= 20 && op <= 28) {
+                if (sp < 1) { pc = end; break; }
+                a = st[--sp];
+                switch (op) {
+                case 20: a = sat32(-(int64_t)a); break;
+                case 21: a = sat32(a < 0 ? -(int64_t)a : a); break;
+                case 22: a = f_sin(a); break;
+                case 23: a = f_sin(sat32((int64_t)a + 102944)); break;
+                case 24: a = (int32_t)((uint32_t)a & 0xFFFF0000u); break;
+                case 25: a = a & 0xFFFF; break;
+                case 26: a = f_sqrt(a); break;
+                case 27: a = a < 0 ? 0 : a > ONE ? ONE : a; break;
+                default: a = f_hash(a); break;
+                }
+                st[sp++] = a;
+            } else if (op >= 30 && op <= 32) {
+                if (sp < 3) { pc = end; break; }
+                c = st[--sp]; b = st[--sp]; a = st[--sp];
+                if (op == 30) a = sat32((int64_t)a + f_mul(sat32((int64_t)b - a), c));
+                else if (op == 31) a = a > 0 ? b : c;
+                else a = a < b ? b : a > c ? c : a;
+                st[sp++] = a;
+            } else {
+                pc = end;                         /* unknown opcode: stop */
+            }
+        }
+    }
+}
+
+void preset_tick(uint32_t frame)
+{
     int mode = formula[5];
-    int32_t T = sat32((int64_t)frame * 2621 + (int64_t)((frame * 44u) / 100u));
-    for (int i = 0; i < 16; i++) V[i] = 0;
+    int32_t dt = (int32_t)(formula[8] | formula[9] << 8 | formula[10] << 16 | (uint32_t)formula[11] << 24);
+    uint32_t wrap = formula[12] | formula[13] << 8 | formula[14] << 16 | (uint32_t)formula[15] << 24;
+    if (wrap == 0) wrap = 1;
+    int32_t T = sat32((int64_t)(frame % wrap) * dt);
+    for (int i = 0; i < 64; i++) V[i] = 0;
+    run(2, 2 + prog_split, 0, 0, 0, T, 0, 0);
+    int vstart = 2 + prog_split, vend = prog_len;
     for (int y = 0; y < 8; y++)
         for (int z = 0; z < 8; z++)
             for (int x = 0; x < 8; x++) {
-                int32_t st[18];
-                int sp = 0, pc = 8, end = 8 + len;
-                int32_t R = R_TAB[y * 64 + z * 8 + x], A = A_TAB[z * 8 + x];
-                while (pc < end) {
-                    uint8_t op = formula[pc++];
-                    int32_t a, b, c;
-                    if (op == 0) break;
-                    if (sp > 16) break;                       /* never overflow the stack */
-                    switch (op) {
-                    case 1:
-                        if (pc + 4 > end) { pc = end; break; }
-                        st[sp++] = (int32_t)(formula[pc] | formula[pc + 1] << 8 | formula[pc + 2] << 16 | (uint32_t)formula[pc + 3] << 24);
-                        pc += 4; break;
-                    case 2: st[sp++] = x << 16; break;
-                    case 3: st[sp++] = y << 16; break;
-                    case 4: st[sp++] = z << 16; break;
-                    case 5: st[sp++] = T; break;
-                    case 6: st[sp++] = R; break;
-                    case 7: st[sp++] = A; break;
-                    case 8: st[sp++] = (int32_t)(rnd() & 0xFFFF); break;
-                    case 40: st[sp++] = V[formula[pc++] & 15]; break;
-                    case 41: if (sp < 1) { pc = end; break; } V[formula[pc++] & 15] = st[--sp]; break;
-                    default:
-                        if (op >= 10 && op <= 18) {
-                            if (sp < 2) { pc = end; break; }
-                            b = st[--sp]; a = st[--sp];
-                            switch (op) {
-                            case 10: a = sat32((int64_t)a + b); break;
-                            case 11: a = sat32((int64_t)a - b); break;
-                            case 12: a = f_mul(a, b); break;
-                            case 13: a = f_div(a, b); break;
-                            case 14: a = f_mod(a, b); break;
-                            case 15: a = a < b ? a : b; break;
-                            case 16: a = a > b ? a : b; break;
-                            case 17: a = a < b ? ONE : 0; break;
-                            default: a = a > b ? ONE : 0; break;
-                            }
-                            st[sp++] = a;
-                        } else if (op >= 20 && op <= 28) {
-                            if (sp < 1) { pc = end; break; }
-                            a = st[--sp];
-                            switch (op) {
-                            case 20: a = sat32(-(int64_t)a); break;
-                            case 21: a = sat32(a < 0 ? -(int64_t)a : a); break;
-                            case 22: a = f_sin(a); break;
-                            case 23: a = f_sin(sat32((int64_t)a + 102944)); break;
-                            case 24: a = (int32_t)((uint32_t)a & 0xFFFF0000u); break;
-                            case 25: a = a & 0xFFFF; break;
-                            case 26: a = f_sqrt(a); break;
-                            case 27: a = a < 0 ? 0 : a > ONE ? ONE : a; break;
-                            default: a = f_hash(a); break;
-                            }
-                            st[sp++] = a;
-                        } else if (op >= 30 && op <= 32) {
-                            if (sp < 3) { pc = end; break; }
-                            c = st[--sp]; b = st[--sp]; a = st[--sp];
-                            if (op == 30) a = sat32((int64_t)a + f_mul(sat32((int64_t)b - a), c));
-                            else if (op == 31) a = a > 0 ? b : c;
-                            else a = a < b ? b : a > c ? c : a;
-                            st[sp++] = a;
-                        } else {
-                            pc = end;                         /* unknown opcode: stop */
-                        }
-                    }
-                }
+                run(vstart, vend, x << 16, y << 16, z << 16, T, R_TAB[y * 64 + z * 8 + x], A_TAB[z * 8 + x]);
                 uint32_t rgb;
                 if (mode == 1) rgb = RGB(to_byte(V[8]), to_byte(V[9]), to_byte(V[10]));
                 else rgb = hsv((uint8_t)((V[8] >> 8) & 255), to_byte(V[9]), to_byte(V[10]));

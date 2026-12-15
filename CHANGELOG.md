@@ -2,6 +2,43 @@
 
 The version is shown in the desktop app's window title. Newest first.
 
+## 2026.12.15-r19
+
+- **Previews run at the cube's speed.** The preview now times each step the way the cube does (10 ms per timer
+  step plus about 10 ms to show a frame), so Fairies, Aurora, the clock faces and the rest play at the same pace
+  as on the cube instead of too slow or too fast. Every preview was made again with the new timing.
+- **🧮 Formula presets play smoothly on the cube.** The formula player was rewritten: work that's the same for
+  every LED is done once a frame, repeated parts of a formula are worked out once, and time in a formula is now
+  real seconds. Gyro Hoops goes from about 2.5 frames a second to about 19. Formula previews are a minute long
+  and keep growing in the background.
+- **The speed slider changes on-cube presets.** For the 🧪 on-cube and 🧮 formula presets the slider changes
+  the program's own pace (from half to double speed); each speed is stored on the cube separately. Stock
+  presets can't be changed, and a note under the slider says so.
+- **Clock shows the right time.** After a clock face is sent, the app sends the computer's time again, since
+  the cube started new faces at 12:01.
+- **★ Favourites** replace *Add to Saved Presets*: press ☆ Favourite on any preset (stock, custom, formula,
+  picture). Favourites have their own group, a tray / menu bar menu, and a *★ Favourites only* shuffle choice.
+  Your old saved presets were moved over; presets saved by ID live in *Saved presets (by ID)*.
+- **🔀 Shuffle fixes.** The time to the next preset now counts from when the cube starts playing (no more
+  random-looking gaps while a preset uploads), there's a progress bar with "next in m:ss", the *from* menu
+  shows the whole name, and *Blank* is never shuffled. Shuffle no longer keeps the computer awake: the app
+  stops drawing previews while its window is hidden and tells Windows it may sleep.
+- **Every preset has its own name.** Made-for-the-app presets that shared a name with a stock preset are now
+  "… 2.0" (for example *Fairies 2.0*, *Sunset 2.0*); a few others got new names (*Beating Heart*, *Northern
+  Lights*, *Galaxy Swirl*, and gradients like *Sunset Glow*). Saving a new preset with a taken name adds 2.0,
+  3.0 and so on. Stock names are unchanged.
+- **🌈 Animated gradients.** A gradient can flow through the cube or fade between its colours as a seamless
+  loop. Animated gradients run on the cube as a formula preset, so they're smooth.
+- **🖼 Pictures and animated GIFs are back** in the Preset Generator, as their own mode (amber, so it's easy to
+  tell from 🧮 Formula). Open a picture or GIF, choose how it's laid into the cube, preview, play and save to
+  🎨 Custom Presets → 🖼 My pictures.
+- **8 new music visualizers** that react to sound on the cube: EQ Bars, Spectrum Discs, Beat Rings, Floor
+  Waves, Plane Sweep, Beat Drops, Beat Cube and Beat Fireworks (🎵 Music tab, *Experimental*). They're
+  rewritten for the cube from the ideas in [cube-light](https://github.com/organisciak/cube-light) by Peter
+  Organisciak (MIT licence).
+- **New preview look:** smaller, sharper LEDs with a softer glow, so you can see through the cube.
+- **Mac:** buttons no longer show white text on white, and Quit no longer crashes.
+
 ## 2026.12.08-r18
 
 - **Two preset views instead of four.** ⭐ **Stock Presets** has all the original presets; 🎨 **Custom Presets**

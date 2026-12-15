@@ -10,6 +10,15 @@ __attribute__((section(".ram_cube"))) tittle_cube_t cube;
 __attribute__((section(".ram_state"))) uint32_t fw_state[32];
 static uint32_t frame_no;
 
+/* "TSPD" + a timer value: the desktop app's speed slider patches byte 4 (0 = the preset's own preset_timer). */
+__attribute__((used, aligned(4))) static const volatile uint8_t speed_block[8] = {'T', 'S', 'P', 'D', 0, 0, 0, 0};
+
+static int timer_ticks(void)
+{
+    int t = speed_block[4];
+    return t ? t : (int)preset_timer;
+}
+
 __attribute__((noinline)) static void do_init(void);
 __attribute__((noinline)) static void do_tick(void);
 
@@ -44,14 +53,14 @@ static void do_init(void)
     frame_no = 0;
     cube.begin();
     preset_init();
-    FW_TIMER_SET(6, (int)preset_timer);
+    FW_TIMER_SET(6, timer_ticks());
 }
 
 static void do_tick(void)
 {
     if (FW_TIMER_BUSY(6))
         return;
-    FW_TIMER_SET(6, (int)preset_timer);
+    FW_TIMER_SET(6, timer_ticks());
     preset_tick(frame_no++);
     cube.show();
 }

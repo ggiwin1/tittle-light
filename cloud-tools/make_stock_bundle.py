@@ -2,6 +2,7 @@
 
     python make_stock_bundle.py TittleDump-YYYYMMDD-HHMMSS [native_build_dir]
     python make_stock_bundle.py --patch ID [ID...]     (re-make some previews only)
+    python make_stock_bundle.py --rebuild [native_build_dir]   (re-make every preview from the bundled programs)
 
 Writes desktop-app/stock/stock_presets.json.gz (the 138 presets, programs included),
 desktop-app/stock/clock_music.json.gz (clock faces and music visualisers, when the dump has them: r17 dump script)
@@ -132,9 +133,37 @@ def patch_previews(ids):
     write_previews([(k[0], k[1], v[0], v[1]) for k, v in sorted(items.items())], path)
 
 
+def rebuild_previews(native_dir=None):
+    """Re-make every preview from the bundled programs (no TittleDump needed), after a change to the emulator's
+    timing model. With native_dir (native/build.py output) the native presets are re-bundled first."""
+    if native_dir:
+        meta = json.load(open(os.path.join(native_dir, "native_presets.json")))
+        with gzip.open(os.path.join(OUT, "native_presets.json.gz"), "wt", encoding="utf-8") as fh:
+            json.dump(meta, fh, separators=(",", ":"))
+    jobs = []
+    for f in ("stock_presets.json.gz", "clock_music.json.gz", "native_presets.json.gz"):
+        with gzip.open(os.path.join(OUT, f), "rt", encoding="utf-8") as fh:
+            for a in json.load(fh)["animations"]:
+                if a.get("raw_binary_b64"):
+                    jobs.append(((a["anim_id"], a.get("anim_version") or 1), base64.b64decode(a["raw_binary_b64"]),
+                                 a.get("kind") if a.get("kind") in ("clock", "music") else None))
+    jobs.sort(key=lambda j: -len(j[1]))
+    items = []
+    with Pool(os.cpu_count()) as pool:
+        for key, frames, ms, err in pool.imap_unordered(_preview, jobs):
+            print(key, f"{len(frames)} frames" if frames else f"no preview ({err})", flush=True)
+            if frames:
+                items.append((key[0], key[1], ms, frames))
+    items.sort()
+    write_previews(items, os.path.join(OUT, "previews.bin"))
+    print(f"{len(items)} previews written")
+
+
 def main():
     if sys.argv[1] == "--patch":
         return patch_previews([int(a) for a in sys.argv[2:]])
+    if sys.argv[1] == "--rebuild":
+        return rebuild_previews(sys.argv[2] if len(sys.argv) > 2 else None)
     dump = sys.argv[1]
     native_dir = sys.argv[2] if len(sys.argv) > 2 else None
     os.makedirs(OUT, exist_ok=True)
