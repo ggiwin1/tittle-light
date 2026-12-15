@@ -247,10 +247,19 @@ def _loop_length(frames, fps):
     return None
 
 
-def preview(blob, seconds=20.0, fps=20, kind=None, show_ms=20.0, time_budget=300.0):
-    """Frames (app order) for a preview at `fps` and the frame time in ms.
-    Timing model (r18, checked against a real cube by eye): a tick takes the longest of its timer (1 ms units),
-    its computing time (about 50 000 instructions per ms) and 20 ms for every frame it shows.
+def tick_ms(timer, insns, shows):
+    """How long one tick takes on the real cube (r19 timing model).
+    The timer counts in 10 ms steps and runs while the program computes; every frame shown costs another 10 ms.
+    Fitted to two observations on a real cube (r18 previews: Fairies, timer 1 with 2 frames a tick, looked 25 %
+    slow; Aurora, timer 3, looked 2x fast). About 50 000 instructions per ms."""
+    return max(10.0 * timer, insns / 50000.0, 1.0) + SHOW_MS * shows
+
+
+SHOW_MS = 10.0
+
+
+def preview(blob, seconds=20.0, fps=20, kind=None, time_budget=300.0):
+    """Frames (app order) for a preview at `fps` and the frame time in ms (timing: tick_ms()).
     kind "clock" feeds a running clock, "music" a made-up song. Stops early at an exact loop."""
     import time
     t0 = time.time()
@@ -270,7 +279,7 @@ def preview(blob, seconds=20.0, fps=20, kind=None, show_ms=20.0, time_budget=300
             inputs["bands"] = fake_music(t_ms)
         prog.insns = 0
         shown = prog.tick()
-        cost = max(float(prog.timer), prog.insns / 50000.0, show_ms * len(shown), 1.0)
+        cost = tick_ms(prog.timer, prog.insns, len(shown))
         for k, f in enumerate(shown):
             events.append((t_ms + (k + 1) * cost / len(shown), f))
         t_ms += cost
